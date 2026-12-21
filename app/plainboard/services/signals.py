@@ -450,16 +450,22 @@ def _when(at: datetime) -> str:
     return f"{at:%Y-%m-%d %H:%M} UTC"
 
 
+def _title(s: Signal, limit: int = 300) -> str:
+    """A workflow's title holds names anybody with a fork can choose: as code, no Markdown, link or @mention works."""
+    title = truncate(s.title, limit)
+    return f"`{title}`" if s.pipeline else title
+
+
 def ticket_text(signals: list[Signal]) -> str:
     """What a ticket takes over from its signals: the texts of the first ones, the titles of the rest."""
     parts = []
     for s in signals[:MAX_TICKET_TEXTS]:
         repeats = f", {s.count}× until {_when(s.last_at)}" if s.count > 1 else ""
-        head = f"**Signal: {s.title}** ({s.severity}{', ' + s.category if s.category else ''}, from {s.source or 'unknown'}, {_when(s.created_at)}{repeats})"
+        head = f"**Signal: {_title(s)}** ({s.severity}{', ' + s.category if s.category else ''}, from {s.source or 'unknown'}, {_when(s.created_at)}{repeats})"
         parts.append(f"{head}\n\n{truncate(s.body.strip(), 4000)}" if s.body.strip() else head)
     rest = signals[MAX_TICKET_TEXTS:]
     if rest:
-        lines = [f"- {s.title} ({s.severity}, {s.count}×, {_when(s.last_at)})" for s in rest[:200]]
+        lines = [f"- {_title(s)} ({s.severity}, {s.count}×, {_when(s.last_at)})" for s in rest[:200]]
         more = f"\n- … and {len(rest) - 200} more" if len(rest) > 200 else ""
         parts.append(f"{len(rest)} more signals:\n" + "\n".join(lines) + more)
     return "\n\n---\n\n".join(parts)
@@ -516,7 +522,7 @@ def note(signals: list[Signal], open_total: int) -> str:
     worst = max((RANK[s.severity] for s in signals), default=0)
     head = f"Signals: {len(signals)} new in the inbox ({open_total} open)"
     if len(signals) <= 8:
-        lines = [f"- {s.id} [{s.severity}] {truncate(s.title, 100)} ({s.source or '?'}{', ' + s.category if s.category else ''}{f', {s.count}×' if s.count > 1 else ''})" for s in signals]
+        lines = [f"- {s.id} [{s.severity}] {_title(s, 100)} ({s.source or '?'}{', ' + s.category if s.category else ''}{f', {s.count}×' if s.count > 1 else ''})" for s in signals]
         body = "\n".join(lines)
     else:
         by_severity = {sev: sum(1 for s in signals if s.severity == sev) for sev in reversed(SEVERITIES)}

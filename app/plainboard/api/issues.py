@@ -12,6 +12,7 @@ From outside, with an "api" source's key (``Authorization: Bearer pbi_...``; the
   status}, assignee?}], cursor}``. Keep ``cursor`` and ask with it next time.
 - ``POST /api/v1/issue-sources/{id}/github``: a GitHub source's webhook (signed with its secret): reads it at once.
 - ``POST /api/v1/issue-sources/{id}/gitea``: the same for a Gitea source (#283; ``X-Gitea-Signature``).
+  Either with ``?pipelines=true``: failed ``workflow_run`` events become signals too (services/pipelines.py).
 
 For people (services/access.py): sources (owners make, change and delete them, and set a GitHub or Gitea source's own token,
 which is never shown again: only whether one is set and its account), issues and pull requests (``kind``), tickets

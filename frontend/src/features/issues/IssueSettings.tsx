@@ -256,7 +256,6 @@ export function IssueSourcesEditor({ projectId }: { projectId: number }) {
   );
 }
 
-/** A GitHub or Gitea source's own token (#257, #283): only whether it is set and its account are shown; owners replace or remove it. */
 function WebhookAddress({ label, hint, url }: { label: string; hint: string; url: string }) {
   return (
     <Field group label={label} hint={hint}>
@@ -268,6 +267,7 @@ function WebhookAddress({ label, hint, url }: { label: string; hint: string; url
   );
 }
 
+/** A GitHub or Gitea source's own token (#257, #283): only whether it is set and its account are shown; owners replace or remove it. */
 function SourceToken({ source, path, onSaved }: { source: IssueSource; path: string; onSaved: () => Promise<unknown> }) {
   const { t } = useTranslation();
   const [value, setValue] = useState("");

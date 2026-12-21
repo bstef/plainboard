@@ -51,6 +51,10 @@ def test_signed_failure_without_a_pr_reaches_people_once(client, project, kind):
     body = client.get(f"{base}/signals/{item['id']}").json()["body"]
     link = "https://github.com/o/r/actions/runs/234" if kind == "github" else instance + "/o/r/actions/runs/234"
     assert link in body and "unrelated" not in body and "aaaaaaa" in body
+    # Gitea up to 1.25 has the run's number instead of its id in its address
+    assert deliver(client, src, failed(html_url="http://internal:3000/o/r/actions/runs/17")) == 204
+    body = client.get(f"{base}/signals/{item['id']}").json()["body"]
+    assert ("/o/r/actions/runs/17)" in body) == (kind == "gitea") and "internal" not in body
     assert tick(client) == 0
     assert client.get(base + "/tasks").json() == []
     assert client.get(base + "/runs").json() == []
@@ -114,7 +118,7 @@ def test_only_suppress_a_failure_already_visible_on_a_matching_pr(client, projec
     base = f"/api/projects/{pid}"
     src = source(client, pid, kind="github", repo="o/r", pulls=True)
     client.app_ref.state.issues.transport = pulls_transport([], {"checks": "failure"})
-    payload = failed(event="pull_request", pull_requests=[{"number": 8}], head_sha="abc")
+    payload = failed(event="pull_request", pull_requests=[], head_sha="abc")  # a fork's run names no pull request
     assert deliver(client, src, payload) == 204  # before the first sync
     assert client.get(base + "/signals").json()["total"] == 1
     sync(client)
@@ -164,3 +168,21 @@ def test_revoking_a_key_keeps_its_signals_separate_from_workflows(client, projec
     assert deliver(client, src, failed()) == 204
     items = client.get(base + "/signals").json()["items"]
     assert len(items) == 2 and any(item["title"] == "Disk full" for item in items)
+
+
+def test_names_of_outsiders_stay_text_and_many_runs_share_one_signal(client, project, monkeypatch):
+    from plainboard.services import pipelines
+
+    monkeypatch.setattr(pipelines, "MAX_OPEN", 2)
+    base = f"/api/projects/{project['id']}"
+    src = source(client, project["id"], kind="github", repo="o/r")
+    for run_id in (1, 2, 3, 4, 1):
+        assert deliver(client, src, failed(id=run_id, name="x`** ![](https://evil.example/p) @boss\u202e\n# Hi")) == 204
+    items = client.get(base + "/signals").json()["items"]
+    assert sorted((i["count"], "more failed" in i["title"]) for i in items) == [(1, False), (2, False), (2, True)]
+    more = next(i for i in items if "more failed" in i["title"])
+    assert "/o/r/actions/runs/4)" in client.get(f"{base}/signals/{more['id']}").json()["body"]
+    ids = [i["id"] for i in items if i is not more]
+    task = client.post(f"{base}/signals/ticket", json={"ids": ids}).json()
+    text = next(x for x in client.get(base + "/tasks").json() if x["number"] == task["number"])["description"]
+    assert "`o/r · x'** ![](https://evil.example/p) @boss # Hi failed on main`" in text
