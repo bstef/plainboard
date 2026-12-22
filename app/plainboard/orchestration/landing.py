@@ -46,8 +46,9 @@ import re
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from time import monotonic
 
-from plainboard_protocol import Credentials, PromotePushSpec, PullRequestCheck, PullRequestState, RepoSpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec
+from plainboard_protocol import Credentials, JobState, PromotePushSpec, PullRequestCheck, PullRequestState, RepoSpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -74,6 +75,7 @@ log = logging.getLogger(__name__)
 # Checks appear a moment after a push. A pull request without any after this time has none.
 NO_CHECKS_GRACE_SECONDS = 120
 QUICK = "quick"
+MAX_QUICK_STOPS = 2  # so often in a row a branch's combined quick check is stopped at the time limit before the manager decides
 # How a train's pull request is merged when its checked commit cannot be pushed to the base branch as it is (see
 # the runner's github_merge): a merge commit keeps each branch's commits, a rebase replays them, a squash is the last resort.
 MERGE_METHODS = ["merge", "rebase", "squash"]
@@ -148,6 +150,7 @@ class LandingWatcher:
         # being resolved then (Busy.key). While that is the same, they are not tried again.
         self._held: dict[int, tuple] = {}
         self._looked: dict[int, datetime] = {}  # repository -> when the head of its base branch was last read
+        self._began = monotonic()  # when the current look or tick began
         self._task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
@@ -186,9 +189,14 @@ class LandingWatcher:
                 except TimeoutError:
                     pass
 
+    def _started(self, now: datetime) -> datetime:
+        """The time by the clock of a look that began at ``now``, for a check it has just started: assembling, pushing
+        and the repositories before can take minutes, and time limit, grace periods and duration count from the start."""
+        return now + timedelta(seconds=monotonic() - self._began)
+
     async def look(self, now: datetime | None = None) -> None:
         """Between ticks: only the repositories something is due for (_due), and only their trains."""
-        now = now or utcnow()
+        now, self._began = now or utcnow(), monotonic()
         due = sorted(repository_id for repository_id, at in self._due.items() if at <= now)
         for repository_id in due:
             del self._due[repository_id]
@@ -203,7 +211,7 @@ class LandingWatcher:
                     log.info("Landing for repository %s postponed: %s", repository_id, exc)
 
     async def tick(self, now: datetime | None = None) -> None:
-        now = now or utcnow()
+        now, self._began = now or utcnow(), monotonic()
         self._due.clear()  # each repository that is busy is looked at now and says again what is due
         async with self._sm() as s:
             waiting = await s.scalars(select(Landing.repository_id).where(Landing.status.in_(landing_service.ACTIVE)))
@@ -305,14 +313,19 @@ class LandingWatcher:
             return True
         if state.running:
             if train.mode == QUICK and (now - train.created_at).total_seconds() >= flow_check_service.QUICK_CHECK_LIMIT:
-                await self._runs.runners.of(r.repo.project_id).stop_job(train.job_id)
+                if await self._runs.runners.of(r.repo.project_id).stop_job(train.job_id) and train.stopped_at is None:
+                    train.stopped_at = now
+                    await s.commit()
             return False
         if train.mode == QUICK:
+            if train.stopped_at is not None:  # whatever its exit code: it did not get to its end
+                await self._over_limit(s, r, train, members, state, now)
+                return True
+            for member in members:
+                member.quick_stops = 0
             if state.exit_code != 0:
                 train.finished_at = now
                 summary = f"the combined quick check ended with exit code {state.exit_code}"
-                if (now - train.created_at).total_seconds() >= flow_check_service.QUICK_CHECK_LIMIT:
-                    summary += f" (time limit {flow_check_service.QUICK_CHECK_LIMIT}s)"
                 evidence = f"On the local merge onto {train.base}, {summary}. CI did not start.\n{r.repo.quick_check_command.strip()}\n{state.preview or state.tail}\nFull log: {state.log_path}"
                 await self._failed(s, r, train, members, summary, r.redact(evidence), ["combined quick check"])
                 return True
@@ -336,6 +349,30 @@ class LandingWatcher:
             await self._stuck(s, r, train, members, f"passed the check but could not be pushed to {train.base}: {truncate(landed.detail, 300)}")
         return True
 
+    async def _over_limit(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], state: JobState, now: datetime) -> None:
+        """PlainBoard stopped the quick check at its time limit. That says nothing about the branches: no failed
+        round, no repair. They go on the next train; stopped again there, the manager decides."""
+        for member in members:
+            member.quick_stops += 1
+        spent = [m for m in members if m.quick_stops >= MAX_QUICK_STOPS and not m.hold]
+        for member in spent:
+            member.status, member.train_id, member.group_no, member.quick_stops = LandingStatus.STUCK, None, None, 0
+        await self._abort(s, r, train, [m for m in members if m not in spent], now)
+        output = r.redact(state.preview or state.tail)  # type: ignore[operator]
+        await flow_log.record(
+            s, r.project.id, "train.quick_stopped", train_id=train.id, branches=[m.branch for m in members], given_up=[m.branch for m in spent],
+            limit_seconds=flow_check_service.QUICK_CHECK_LIMIT, evidence=truncate(output, 4000),
+        )  # fmt: skip
+        if spent:
+            listed = "; ".join([await label(s, m) for m in spent])
+            await self._tell_manager(
+                s, r,
+                f"Not landed in {r.repo.name}: {listed}. The combined quick check exceeds its limit of {timing_service.duration(flow_check_service.QUICK_CHECK_LIMIT)}: PlainBoard stopped it {MAX_QUICK_STOPS} times in a row. "
+                "This does not count as a failure of the branches, and nobody repairs it. PlainBoard has stopped for them. "
+                f"Have the quick check made faster, or what hangs in it fixed, then hand them over again with merge_when_green.\nQuick check: {truncate(r.repo.quick_check_command.strip(), 300)}\n"
+                f"End of its output: {output[-600:].strip() or '(none)'}\nFull log: {state.log_path}",
+            )
+
     async def _after_quick(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], now: datetime) -> bool:
         """Start CI on the exact merge that passed, without fetching or merging the branches again."""
         runner = self._runs.runners.of(r.repo.project_id)
@@ -351,7 +388,7 @@ class LandingWatcher:
         else:
             await self._abort(s, r, train, members, now)
             return True
-        train.mode, train.created_at = r.mode, now
+        train.mode, train.created_at = r.mode, self._started(now)
         await s.commit()
         await flow_log.record(s, r.project.id, "train.departed", train_id=train.id, branches=list(result.merged), mode=train.mode)
         return False
@@ -653,6 +690,7 @@ class LandingWatcher:
                 return
             elif r.mode == landing_service.COMMAND:
                 train.job_id = await self._start_command(r, r.repo.check_command)
+            train.created_at = now = self._started(now)
             s.add(train)
             await s.flush()
             for landing in on_train:
@@ -803,6 +841,7 @@ class LandingWatcher:
             )
             return True
         job_id = await self._start_command(r, r.repo.check_command, train.head_sha if train.mode == QUICK else "") if r.mode == landing_service.COMMAND else None
+        now = self._started(now)
         train.direct, train.mode, train.created_at, train.job_id = True, r.mode or landing_service.UNCHECKED, now, job_id
         if r.mode is None:
             train.status, train.finished_at = TrainStatus.LANDED, now  # nothing checks this repository
@@ -868,7 +907,7 @@ class LandingWatcher:
             return
         if running is not None:  # the base branch moved on: the newer head contains the older one, its checks are what counts
             running.status, running.finished_at = TrainStatus.ABORTED, now
-        s.add(Train(project_id=r.project.id, repository_id=r.repo.id, mode=landing_service.GITHUB, direct=True, size=0, status=TrainStatus.CHECKING, created_at=now, base=base, head_sha=head))
+        s.add(Train(project_id=r.project.id, repository_id=r.repo.id, mode=landing_service.GITHUB, direct=True, size=0, status=TrainStatus.CHECKING, created_at=self._started(now), base=base, head_sha=head))
         await s.commit()
 
     async def _remind(self, s: AsyncSession, r: Repo, now: datetime) -> None:
