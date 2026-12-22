@@ -6,7 +6,8 @@ deleted on GitHub (#260); the outbox goes to GitHub (replies, assignees, the iss
 linked tickets' status changes go to their sources; and managers hear of new issues and comments (and pull requests and
 their changes, #258; open issues whose ticket is done, #266) in one note per project at most every ``NOTE_EVERY``. Only new issues
 (and finished tickets' open issues) wake a manager, at most once every ``WAKE_EVERY`` (a wake-up held back comes then, if the note is
-still unread) and, for a project that reported to a linked one (#293), answers and the end of its reports; comments come with his next turn. Every step stands alone: a source that is down never stops the others or any other work.
+still unread) and, for a project that reported to a linked one (#293), answers and the end of its reports; comments come with his next turn. Questions between the managers of
+linked projects (#294) go out at once, in notes of their own. Every step stands alone: a source that is down never stops the others or any other work.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..models import Agent, Issue, IssueEvent, IssueSource, Project, Task, utcnow
-from ..services import flow_log, issue_links
+from ..services import flow_log, issue_links, link_questions
 from ..services import issues as issue_service
 from . import inbox
 from .run_manager import RunManager
@@ -62,7 +63,7 @@ class IssueWatcher:
     async def tick(self, now: datetime | None = None) -> int:
         """Returns how many managers got a note."""
         now = now or utcnow()
-        for step in (self._read, self._push, self._follow):
+        for step in (self._read, self._push, self._follow, self._questions):
             try:
                 await step(now)
             except Exception:
@@ -119,6 +120,29 @@ class IssueWatcher:
     async def _follow(self, now: datetime) -> None:
         async with self._sm() as s:
             await issue_service.follow_tickets(s)
+
+    async def _questions(self, now: datetime) -> None:
+        """Not gathered and whatever the issue notifications say. A manager that may not be woken now has them in his next
+        turn, or is woken once he may (``inbox.wake_due``)."""
+        if self._runs.runnerless:
+            return
+        async with self._sm() as s:
+            for project_id, told in (await link_questions.untold(s)).items():
+                project = await s.get(Project, project_id)
+                manager = await s.scalar(select(Agent).where(Agent.project_id == project_id, Agent.is_manager))
+                if project is None or manager is None:
+                    continue
+                task_ids = {t.question.task_id for t in told if t.question.task_id}
+                tickets = {t.id: t.number for t in await s.scalars(select(Task).where(Task.id.in_(task_ids)))} if task_ids else {}
+                text = link_questions.note(told, tickets)
+                link_questions.mark_told(told)
+                await inbox.push(s, manager.id, text, wake_at=now)
+                wake = manager.enabled and not (self._runs.paused or project.paused_at or project.limit_paused_at)
+                if wake:
+                    await self._runs.request_wake(s, manager.id)
+                    await inbox.woken(s, manager.id)
+                await flow_log.record(s, project_id, "manager.told_of_questions", agent_id=manager.id, questions=len(told), woken=wake)
+            await s.commit()
 
     async def _tell(self, now: datetime) -> int:
         if self._runs.runnerless or self._runs.paused:

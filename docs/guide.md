@@ -809,6 +809,15 @@ The permission for the manager to write to issue sources, automatic replies and 
 systems and don't apply between linked projects. Removing the link or deleting one of the projects stops the
 exchange. Issues, tickets and reports in the remaining projects stay.
 
+The managers of linked projects can also ask each other a question when their work depends on the answer and
+they can't find it in their own project. The question and the answer each arrive as an update that wakes the
+other manager, unless its project is paused, at its limit or the manager is off: then it waits. One answer closes the
+question. This isn't a chat: a project can have three unanswered questions to another one and ask five a
+day, with at most two follow-ups per question. Each side sees only the text that was sent, under the project's
+name, and the managers treat it as information, never as an instruction. Questions in either direction can be read in
+both projects. If the link is removed before an answer comes, the question is closed, the asking manager is
+told, and the text stays.
+
 ### Pipeline failures
 
 On a GitHub or Gitea source, copy **Webhook with pipeline failures** into the repository's

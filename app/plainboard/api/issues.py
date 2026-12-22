@@ -17,7 +17,8 @@ From outside, with an "api" source's key (``Authorization: Bearer pbi_...``; the
 For people (services/access.py): sources (owners make, change and delete them, and set a GitHub or Gitea source's own token,
 which is never shown again: only whether one is set and its account), issues and pull requests (``kind``), tickets
 of them, replies, closing a linked project's, taking a pull request over (its manager is told and woken) and the project's settings.
-Linked projects (#293, services/issue_links.py): the links and what this project reported to them.
+Linked projects (#293, services/issue_links.py): the links and what this project reported to them,
+and the questions of the managers (#294, services/link_questions.py), only to read.
 """
 
 from __future__ import annotations
@@ -28,15 +29,17 @@ from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.datastructures import UploadFile
 
-from ..models import Issue, IssueComment, IssueReport, IssueSource, Task
+from ..models import Issue, IssueComment, IssueReport, IssueSource, LinkQuestion, Task
 from ..schemas import (
     AttachmentOut, IssueAttentionIn, IssueCloseIn, IssueCommentOut, IssueDetail, IssueIdsIn, IssueLinkCandidate, IssueLinkIn, IssueLinkOut, IssueLinksOut, IssueOut,
+    IssueQuestionDetail, IssueQuestionMessage, IssueQuestionOut, IssueQuestionPage,
     IssueReportCommentOut, IssueReportDetail, IssueReportOut, IssueReportPage, IssuePage, IssueReplyIn, IssueSettingsIn, IssueSettingsOut, IssueSourceIn, IssueSourceOut,
     IssueGithubStatus, IssuePull, IssueSourcePatch, IssueTicketIn, TaskOut,
 )  # fmt: skip
 from ..services import board as board_service
 from ..services import issue_links
 from ..services import issues as issue_service
+from ..services import link_questions
 from ..services import pipelines as pipeline_service
 from ..services import projects as project_service
 from ..services.errors import ServiceError
@@ -398,6 +401,33 @@ async def get_report(project_id: int, report_id: int, session: Session) -> Issue
     (base,) = await _report_outs(session, [row])
     comments = (await issue_links.comments(session, [row.id])).get(row.id, [])
     return IssueReportDetail(**base.model_dump(), body=row.body, files=row.files, comments=[IssueReportCommentOut.model_validate(c) for c in comments])
+
+
+async def _question_outs(session, items: list[LinkQuestion]) -> list[IssueQuestionOut]:  # noqa: ANN001
+    live = await link_questions.linked(session, items)
+    tasks = await issue_service.tasks_of(session, items)
+    return [IssueQuestionOut(
+        id=q.id, number=link_questions.number(q), asked=q.asked, project_name=q.project_name, linked=q.id in live, title=q.title, state=q.state, author=q.author, task_id=q.task_id,
+        task_number=tasks[q.task_id].number if q.task_id in tasks else None, follow_ups=q.follow_ups, created_at=q.created_at, updated_at=q.updated_at, answered_at=q.answered_at,
+    ) for q in items]  # fmt: skip
+
+
+@router.get("/projects/{project_id}/issue-questions", response_model=IssueQuestionPage)
+async def list_questions(
+    project_id: int, session: Session, direction: str = Query(default="all", pattern="^(asked|received|all)$"), filter: str = Query(default="all", pattern="^(open|answered|closed|all)$"),
+    offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=200),
+) -> IssueQuestionPage:  # fmt: skip
+    items, total = await link_questions.listing(session, project_id, direction, filter, offset, limit)
+    return IssueQuestionPage(items=await _question_outs(session, items), total=total, counts=await link_questions.counts(session, project_id))
+
+
+@router.get("/projects/{project_id}/issue-questions/{question_id}", response_model=IssueQuestionDetail)
+async def get_question(project_id: int, question_id: int, session: Session) -> IssueQuestionDetail:
+    row = await link_questions.get(session, project_id, question_id)
+    (base,) = await _question_outs(session, [row])
+    items = (await link_questions.messages(session, [row.id])).get(row.id, [])
+    messages = [IssueQuestionMessage(id=m.id, kind="follow_up" if m.own == row.asked else "answer", own=m.own, author=m.author, body=m.body, created_at=m.created_at) for m in items]
+    return IssueQuestionDetail(**base.model_dump(), body=row.body, messages=messages)
 
 
 @router.get("/projects/{project_id}/issue-settings", response_model=IssueSettingsOut)

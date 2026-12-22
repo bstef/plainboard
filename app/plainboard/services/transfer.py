@@ -98,6 +98,8 @@ TABLES: tuple[Table, ...] = (
     Table("issue_events", refs={"source_id": "issue_sources", "issue_id": "issues"}),
     Table("issue_reports", refs={"source_id": "issue_sources", "issue_id": "issues", "task_id": "tasks"}),
     Table("issue_report_comments", ("report_id", "issue_reports"), {"report_id": "issue_reports"}),
+    Table("link_questions", refs={"source_id": "issue_sources", "peer_id": "link_questions", "task_id": "tasks"}, reset={"news": ""}),  # #294
+    Table("link_question_messages", ("question_id", "link_questions"), {"question_id": "link_questions"}),
     Table("support_agents"),  # #253: with its key (only its hash), unless this installation has that key already
     Table("attachments", refs={"task_id": "tasks", "uploaded_by_agent_id": "agents", "doc_site_id": "doc_sites", "signal_id": "signals", "issue_id": "issues", "issue_comment_id": "issue_comments"}, late={"idea_id": "ideas"}),
     Table("comments", ("task_id", "tasks"), {"task_id": "tasks", "author_agent_id": "agents"}),
@@ -317,6 +319,8 @@ async def import_project(session: AsyncSession, source: IO[bytes], *, passphrase
                     values["slug"] = await project_service.unique_slug(session, str(values.get("name") or "project"))
                 elif spec.name == "assignments" and values.get("status") in (AssignmentStatus.QUEUED, AssignmentStatus.RUNNING):
                     values.update(status=AssignmentStatus.CANCELLED, finished_at=now, result=values.get("result") or MOVED)
+                elif spec.name == "link_questions" and values.get("state") == "open":
+                    values["state"] = "closed"  # the link stayed behind, so no answer comes any more
                 elif spec.name == "attachments" and values.get("purged_at"):
                     values["storage_name"] = uuid.uuid4().hex  # its file was deleted by the retention: the entry comes along
                 elif spec.name == "attachments":

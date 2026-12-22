@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..models import Attachment, Issue, IssueComment, IssueReport, IssueReportComment, IssueSource, Project, ProjectRole, Task, TaskStatus, User, utcnow
 from . import board as board_service
 from . import issues as issue_service
+from . import link_questions
 from . import users as user_service
 from .errors import NotFound, ServiceError
 from .util import truncate
@@ -82,10 +83,13 @@ async def linked(session: AsyncSession, project_id: int) -> bool:
 
 
 async def menu_counts(session: AsyncSession, project_id: int) -> dict[str, int]:
-    """Whether the issues have something to show without any issue: linked projects and own reports."""
+    """Whether the issues have something to show without any issue: linked projects, own reports and questions."""
+    questions = await link_questions.counts(session, project_id)
     return {
         "links": await session.scalar(select(func.count(IssueSource.id)).where(*_live(), IssueSource.project_id == project_id)) or 0,
         "reports": await session.scalar(select(func.count(IssueReport.id)).where(IssueReport.project_id == project_id)) or 0,
+        "questions": questions["all"],
+        "questions_open": questions["open"],
     }
 
 
@@ -137,6 +141,7 @@ async def link(session: AsyncSession, project_id: int, other_id: int, by: User |
         known = select(Issue).join(IssueReport, IssueReport.issue_id == Issue.id).where(IssueReport.source_id == source.id)
         for issue in list(await session.scalars(known)):
             await tell_state(session, issue)
+        await link_questions.renamed(session, source.peer_id, source.name)
     await session.commit()
     publish(project_id)
     publish(other_id)
@@ -148,6 +153,7 @@ async def unlink(session: AsyncSession, project_id: int, other_id: int, by: User
     await _check_owner(session, by, project_id, other_id)
     if not any(x.project.id == other_id for x in await links(session, project_id)):
         raise NotFound("These projects are not linked.")
+    await link_questions.end(session, project_id, other_id)
     await session.execute(update(IssueSource).where(
         IssueSource.kind == KIND, or_((IssueSource.project_id == project_id) & (IssueSource.peer_id == other_id), (IssueSource.project_id == other_id) & (IssueSource.peer_id == project_id)),
     ).values(enabled=False))  # fmt: skip
@@ -161,11 +167,13 @@ async def renamed(session: AsyncSession, project: Project) -> None:
     await session.execute(update(IssueSource).where(*_live(), IssueSource.peer_id == project.id).values(name=project.name))
     here = select(IssueSource.id).where(*_live(), IssueSource.project_id == project.id)
     await session.execute(update(IssueReport).where(IssueReport.source_id.in_(here)).values(target_name=project.name, updated_at=IssueReport.updated_at).execution_options(synchronize_session=False))
+    await link_questions.renamed(session, project.id, project.name)
 
 
 async def project_goes(session: AsyncSession, project_id: int) -> list[int]:
     """The project is about to be deleted: its links end, the others keep their issues and reports. Returns them."""
     peers = [x.project.id for x in await links(session, project_id)]
+    await link_questions.end(session, project_id)
     await session.execute(update(IssueSource).where(IssueSource.kind == KIND, IssueSource.peer_id == project_id).values(enabled=False))
     return peers
 
