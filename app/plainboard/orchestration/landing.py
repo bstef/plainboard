@@ -44,6 +44,8 @@ import asyncio
 import logging
 import re
 import secrets
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from time import monotonic
@@ -88,6 +90,9 @@ RED_REMIND_SECONDS = 4 * 3600  # a red base branch nothing repairs: the manager 
 HOST_POLL_SECONDS = 10
 HOST_EARLY_SECONDS = 45
 HOST_LATE_SECONDS = 300
+# Repositories looked at side by side: each look has a database connection of its own, and the pool is shared with everything else.
+SIDE_BY_SIDE = 8
+_began: ContextVar[float] = ContextVar("landing_look_began")  # when the look of this task began (monotonic)
 ACTIONS_RUN = re.compile(r"/actions/runs/(\d+)")
 
 
@@ -150,16 +155,21 @@ class LandingWatcher:
         # being resolved then (Busy.key). While that is the same, they are not tried again.
         self._held: dict[int, tuple] = {}
         self._looked: dict[int, datetime] = {}  # repository -> when the head of its base branch was last read
-        self._began = monotonic()  # when the current look or tick began
+        # Each repository is looked at in a task of its own, one at a time, so one whose git takes minutes holds up no other.
+        self._looks: dict[int, asyncio.Task[None]] = {}
+        self._missed: set[int] = set()  # something got due while its repository was being looked at: again right after
+        self._slots = asyncio.Semaphore(SIDE_BY_SIDE)
         self._task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._loop(), name="landing-watcher")
 
     async def stop(self) -> None:
-        if self._task:
-            self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)  # its database connection is back before the engine goes
+        tasks = [t for t in (self._task, *self._looks.values()) if t]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)  # their database connections are back before the engine goes
+        self._looks.clear()  # one cancelled before it began did not take itself off
 
     def wake(self, repository_id: int) -> None:
         """Something of this repository may go on now (a branch was handed over): look at it right away."""
@@ -174,9 +184,9 @@ class LandingWatcher:
             try:
                 if loop.time() >= tick_at:
                     tick_at = loop.time() + self._interval
-                    await self.tick()
+                    await self._start_tick()
                 else:
-                    await self.look()
+                    self._start_due()
             except Exception:
                 log.exception("Landing watcher tick failed")
             self._wake.clear()
@@ -190,52 +200,92 @@ class LandingWatcher:
                     pass
 
     def _started(self, now: datetime) -> datetime:
-        """The time by the clock of a look that began at ``now``, for a check it has just started: assembling, pushing
-        and the repositories before can take minutes, and time limit, grace periods and duration count from the start."""
-        return now + timedelta(seconds=monotonic() - self._began)
+        """The time by the clock of a look that began at ``now``, for a check it has just started: assembling
+        and pushing can take minutes, and time limit, grace periods and duration count from the start."""
+        return now + timedelta(seconds=monotonic() - _began.get())
 
     async def look(self, now: datetime | None = None) -> None:
-        """Between ticks: only the repositories something is due for (_due), and only their trains."""
-        now, self._began = now or utcnow(), monotonic()
-        due = sorted(repository_id for repository_id, at in self._due.items() if at <= now)
-        for repository_id in due:
-            del self._due[repository_id]
-        if not due:
-            return
-        async with self._sm() as s:
-            for repository_id in due:
-                try:
-                    await self._repository(s, repository_id, now, quick=True)
-                except (RunnerError, ServiceError) as exc:
-                    await s.rollback()
-                    log.info("Landing for repository %s postponed: %s", repository_id, exc)
+        """Between ticks: only the repositories something is due for (_due), and only their trains. Waits for these looks
+        (the loop does not: a repository that takes long would hold up the others)."""
+        await asyncio.gather(*self._start_due(now))
 
     async def tick(self, now: datetime | None = None) -> None:
-        now, self._began = now or utcnow(), monotonic()
-        self._due.clear()  # each repository that is busy is looked at now and says again what is due
+        """Every repository once, and waits for all of them (the loop does not)."""
+        await asyncio.gather(*await self._start_tick(now))
+
+    def _start_due(self, now: datetime | None = None) -> list[asyncio.Task[None]]:
+        at = now or utcnow()
+        looks = []
+        for repository_id in sorted(r for r, due in self._due.items() if due <= at):
+            del self._due[repository_id]
+            if repository_id in self._looks:
+                self._missed.add(repository_id)
+            else:
+                looks.append(self._start_look(repository_id, lambda s, when, r=repository_id: self._quick_look(s, r, when), now))
+        return looks
+
+    async def _start_tick(self, now: datetime | None = None) -> list[asyncio.Task[None]]:
+        # Each repository that is busy is looked at now and says again what is due. One still being looked at keeps what it said.
+        self._due = {r: due for r, due in self._due.items() if r in self._looks}
         async with self._sm() as s:
             waiting = await s.scalars(select(Landing.repository_id).where(Landing.status.in_(landing_service.ACTIVE)))
             running = await s.scalars(select(Train.repository_id).where(Train.status.in_(landing_service.RUNNING_TRAINS)))
             busy = {*waiting, *running}
-            for repository_id in sorted(busy):
-                try:
-                    await self._repository(s, repository_id, now)
-                except (RunnerError, ServiceError) as exc:  # e.g. the runner or the git host is unreachable: next time
-                    await s.rollback()
-                    log.info("Landing for repository %s postponed: %s", repository_id, exc)
-            await self._held_long(s, now)
-            for promotion_id in list(await s.scalars(select(Promotion.id).where(Promotion.status == PromotionStatus.CHECKING))):
-                try:
-                    await self._promotion(s, promotion_id, now)
-                except (RunnerError, ServiceError) as exc:
-                    await s.rollback()
-                    log.info("Promotion %s not looked at: %s", promotion_id, exc)
-            for repository_id in list(await s.scalars(select(Repository.id).order_by(Repository.id))):
-                try:
-                    await self._guard(s, repository_id, repository_id in busy, now)
-                except (RunnerError, ServiceError) as exc:
-                    await s.rollback()
-                    log.info("Base branch of repository %s not looked at: %s", repository_id, exc)
+            repositories = list(await s.scalars(select(Repository.id).order_by(Repository.id)))
+        looks = []
+        for repository_id in sorted(repositories, key=lambda r: (r not in busy, r)):  # what lands goes before looks at quiet base branches
+            if repository_id not in self._looks:  # else it takes longer than a tick: looked at with the next one
+                looks.append(self._start_look(repository_id, lambda s, when, r=repository_id: self._full_look(s, r, r in busy, when), now))
+        return looks
+
+    def _start_look(self, repository_id: int, look: Callable[[AsyncSession, datetime], Awaitable[None]], now: datetime | None) -> asyncio.Task[None]:
+        async def run() -> None:
+            try:
+                async with self._slots, self._sm() as s:
+                    _began.set(monotonic())
+                    await look(s, now or utcnow())
+            except Exception:
+                log.exception("Looking at repository %s failed", repository_id)
+                raise
+            finally:
+                del self._looks[repository_id]
+                if repository_id in self._missed:
+                    self._missed.discard(repository_id)
+                    self._due[repository_id] = utcnow()
+                if repository_id in self._due:
+                    self._wake.set()  # the loop went to sleep before it knew
+
+        task = self._looks[repository_id] = asyncio.create_task(run(), name=f"landing-{repository_id}")
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())  # logged above, whether or not somebody waits for it
+        return task
+
+    async def _quick_look(self, s: AsyncSession, repository_id: int, now: datetime) -> None:
+        try:
+            await self._repository(s, repository_id, now, quick=True)
+        except (RunnerError, ServiceError) as exc:
+            await s.rollback()
+            log.info("Landing for repository %s postponed: %s", repository_id, exc)
+
+    async def _full_look(self, s: AsyncSession, repository_id: int, busy: bool, now: datetime) -> None:
+        if busy:
+            try:
+                await self._repository(s, repository_id, now)
+            except (RunnerError, ServiceError) as exc:  # e.g. the runner or the git host is unreachable: next time
+                await s.rollback()
+                log.info("Landing for repository %s postponed: %s", repository_id, exc)
+            await self._held_long(s, repository_id, now)
+        checking = select(Promotion.id).where(Promotion.repository_id == repository_id, Promotion.status == PromotionStatus.CHECKING)
+        for promotion_id in list(await s.scalars(checking)):
+            try:
+                await self._promotion(s, promotion_id, now)
+            except (RunnerError, ServiceError) as exc:
+                await s.rollback()
+                log.info("Promotion %s not looked at: %s", promotion_id, exc)
+        try:
+            await self._guard(s, repository_id, busy, now)
+        except (RunnerError, ServiceError) as exc:
+            await s.rollback()
+            log.info("Base branch of repository %s not looked at: %s", repository_id, exc)
 
     async def _repo(self, s: AsyncSession, repository_id: int) -> Repo | None:
         repo = await s.get(Repository, repository_id)
@@ -581,11 +631,11 @@ class LandingWatcher:
         await flow_log.record(s, r.project.id, "train.held_back", train_id=train.id, held=[m.branch for m in held], branches=[m.branch for m in members])
         return True
 
-    async def _held_long(self, s: AsyncSession, now: datetime) -> None:
+    async def _held_long(self, s: AsyncSession, repository_id: int, now: datetime) -> None:
         """A branch held for a message for HOLD_TELL_SECONDS: its author has neither handed it over again nor
         confirmed it. The manager hears it once (it may not have meant a change, or the author may be stuck)."""
         for landing in await landing_service.held_long(s, now):
-            if landing.hold_told_at is not None:
+            if landing.repository_id != repository_id or landing.hold_told_at is not None:
                 continue
             landing.hold_told_at = now
             await s.commit()

@@ -397,6 +397,49 @@ def test_between_ticks_a_train_leaves_and_its_check_is_read_within_seconds(clien
     assert len(fake.land_specs) == 1 and not watcher._due
 
 
+def test_a_slow_repository_holds_up_no_other_and_is_looked_at_again_right_after(client, project, monkeypatch):
+    pid = project["id"]
+    watcher = client.app_ref.state.landing
+    fake = team_with_branches(client, pid, ["feat-a"])
+    assert client.post(f"/api/projects/{pid}/repositories", json={"url": "https://gitlab.com/acme/web.git", "check_command": "./web.sh"}).status_code == 201
+    slow, other = (r["id"] for r in client.get(f"/api/projects/{pid}/repositories").json())
+    member = make_member(client, pid, "Web")
+    fake.branches["feat-w"] = "sha-feat-w"
+    chat(client, member["id"], "TOOL merge_when_green " + json.dumps({"repository": "web", "branch": "feat-w"}))
+    wait_for(lambda: idle(client, pid))
+    assemble, asked = fake.assemble_train, []
+
+    async def held_up(spec):
+        asked.append(spec.key)
+        while spec.key == f"p{pid}-r{slow}" and not getattr(fake, "go", False):
+            await asyncio.sleep(0.01)
+        return await assemble(spec)
+
+    monkeypatch.setattr(fake, "assemble_train", held_up)
+
+    async def start() -> None:
+        await watcher._start_tick()
+
+    client.portal.call(start)
+    wait_for(lambda: [c.command for c in fake.check_specs] == ["./web.sh"] and other not in watcher._looks)
+    fake.jobs[fake.check_specs[0].id] = JobState(running=False, exit_code=0, log_path="/jobs/check.log", tail="all passed")
+    client.portal.call(start)
+    wait_for(lambda: [s.key for s in fake.land_specs] == [f"p{pid}-r{other}"] and other not in watcher._looks)
+    assert set(watcher._looks) == {slow} and asked.count(f"p{pid}-r{slow}") == 1  # one look at a repository at a time
+
+    # Something gets due while it is being looked at: not lost, looked at again when that look is over.
+    watcher.quick = 5
+    client.portal.call(watcher.wake, slow)
+    client.portal.call(watcher.look)
+    wait_for(lambda: slow in watcher._missed)
+    watcher._due.clear()
+    watcher.quick = 0  # the look itself asks for nothing
+    client.portal.call(watcher._task.cancel)
+    fake.go = True
+    wait_for(lambda: not watcher._looks)
+    assert set(watcher._due) == {slow} and [c.command for c in fake.check_specs] == ["./web.sh", "./ci.sh"]
+
+
 def hand_over(client, pid: int, fake: FakeRunner, name: str, branch: str) -> None:
     member = make_member(client, pid, name)
     fake.branches[branch] = f"sha-{branch}"
@@ -1692,11 +1735,16 @@ def test_branches_whose_content_is_on_the_base_branch_are_removed_every_hour_and
     tick(now + timedelta(minutes=61))
     assert len(fake.tidy_specs) == 2
     assert len([t for t in inbox(client, pid) if "parked" in t]) == 1
+    fake.tidy_complete, fake.stale_branches, stale = False, [], fake.stale_branches  # out of time before it got to that branch
+    tick(now + timedelta(minutes=122))
+    fake.tidy_complete, fake.stale_branches = True, stale
+    tick(now + timedelta(minutes=183))
+    assert len(fake.tidy_specs) == 4 and len([t for t in inbox(client, pid) if "parked" in t]) == 1
 
     # Switched off: nothing is looked at.
     assert client.patch(f"/api/repositories/{repo['id']}", json={"tidy_branches": False}).json()["tidy_branches"] is False
-    tick(now + timedelta(hours=3))
-    assert len(fake.tidy_specs) == 2
+    tick(now + timedelta(hours=5))
+    assert len(fake.tidy_specs) == 4
 
 
 def test_a_file_a_member_shows_in_its_own_chat_is_named_to_the_manager(client, project):
