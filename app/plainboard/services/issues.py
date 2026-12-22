@@ -345,9 +345,11 @@ async def remove(session: AsyncSession, project_id: int, issue_id: int) -> None:
         removed = {k: v for k, v in (source.removed or {}).items() if k != issue.external_id}
         removed[issue.external_id] = utcnow().isoformat()
         source.removed = dict(list(removed.items())[-MAX_REMOVED:])
-    await issue_links.removed(session, issue)
+    reporter = await issue_links.removed(session, issue)
     task_ids = await _remove(session, [issue], source, "was removed from PlainBoard")
     await session.commit()
+    if reporter is not None:
+        publish(reporter)
     for task_id in task_ids:
         await board_service.publish_task_id(session, task_id)
     publish(project_id)
@@ -663,7 +665,7 @@ async def menu_counts(session: AsyncSession, project_id: int) -> dict[str, int]:
         .where(Issue.project_id == project_id)
         .group_by(Issue.kind, Issue.state, Issue.seen, Issue.task_id.is_(None), Issue.attention_since.is_not(None))
     )
-    out = dict(total=0, open=0, new=0, attention=0, pull_attention=0)
+    out = dict(total=0, open=0, new=0, attention=0, pull_attention=0, **await issue_links.menu_counts(session, project_id))
     for kind, state, seen, unlinked, pending, n in rows:
         out["total"] += n
         if state == "open":

@@ -37,6 +37,7 @@ import type {
   Promotion,
   PromotionPreview,
   Idea,
+  IssueLinks,
   IssueSource,
   IdeasData,
   IdeaVersion,
@@ -216,9 +217,13 @@ export const useNotes = (pid: number) =>
 export const useIssueSources = (pid: number) =>
   useQuery({ queryKey: [...qk.issues(pid), "sources"], queryFn: () => api.get<IssueSource[]>(`/projects/${pid}/issue-sources`) });
 
-/** New and open issues, for the menu's counter. */
+/** The project's linked projects (#293). */
+export const useIssueLinks = (pid: number) =>
+  useQuery({ queryKey: [...qk.issues(pid), "links"], queryFn: () => api.get<IssueLinks>(`/projects/${pid}/issue-links`) });
+
+/** New and open issues, for the menu's counter; `links` and `reports`: linked projects and what was reported to them. */
 export const useIssueCount = (pid: number) =>
-  useQuery({ queryKey: [...qk.issues(pid), "count"], queryFn: () => api.get<{ attention: number; pull_attention: number; new: number; open: number; total: number }>(`/projects/${pid}/issues/count`) });
+  useQuery({ queryKey: [...qk.issues(pid), "count"], queryFn: () => api.get<{ attention: number; pull_attention: number; new: number; open: number; total: number; links: number; reports: number }>(`/projects/${pid}/issues/count`) });
 
 /** How many signals are in the inbox, per severity: for the menu's counter. */
 export const useSignalCounts = (pid: number) =>

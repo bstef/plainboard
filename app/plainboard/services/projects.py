@@ -206,6 +206,9 @@ async def update(session: AsyncSession, project: Project, data: ProjectUpdate) -
         await _tell_description_large(session, project)
     await session.commit()
     bus.publish(project.id, "project.updated", to_out(project))
+    if renamed:
+        for link in await issue_links.links(session, project.id):
+            issue_links.publish(link.project.id)
     for task in changed:
         if isinstance(task, Task):
             await board_service.publish_task(session, task)
