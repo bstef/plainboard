@@ -793,16 +793,17 @@ manager turn.
 
 ### Linked projects
 
-If one project builds on another in the same PlainBoard, an owner of both can link them. The link works in
-both directions and is off until someone makes it. The manager of one project can then pass a bug on to
-the other, with files and a note of its own ticket that waits for it. It arrives there as an ordinary issue
-from the reporting project and becomes a ticket only when a person or the manager makes one of it.
+If one project builds on another in the same PlainBoard, an owner of both can link them under **Project
+settings → Linked projects**. The link works in both directions and is off until someone makes it. The
+manager of one project can then pass a bug on to the other, with files and a note of its own ticket that
+waits for it. It arrives there as an ordinary issue from the reporting project and becomes a ticket only
+when a person or the manager makes one of it.
 
-The reporting project keeps its own list of what it reported, with the state (not taken up, accepted, in
-progress, fixed, closed without a fix) and the comments written for it. It never sees the other project's
-tickets, board, team or files, and its own ticket numbers aren't sent along. When the linked ticket is done, the
-issue closes as fixed. The reporting manager is told about answers, fixes and issues closed without a fix.
-It can open an issue again if the bug is still there.
+The reporting project keeps its own list of what it reported, under **Issues → Reported**, with the state
+(not taken up, accepted, in progress, fixed, closed without a fix) and the comments written for it. It
+never sees the other project's tickets, board, team or files, and its own ticket numbers aren't sent
+along. When the linked ticket is done, the issue closes as fixed. The reporting manager is told about
+answers, fixes and issues closed without a fix. It can open an issue again if the bug is still there.
 
 The permission for the manager to write to issue sources, automatic replies and assignees are about outside
 systems and don't apply between linked projects. Removing the link or deleting one of the projects stops the

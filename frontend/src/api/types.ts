@@ -1821,7 +1821,8 @@ export interface Issue {
   id: number;
   source_id: number;
   source_name: string;
-  source_kind: IssueSource["kind"];
+  /** "project": a linked project (#293), never in the list of sources. */
+  source_kind: IssueSource["kind"] | "project";
   /** The issue's number or id at its source. */
   number: string | null;
   title: string;
@@ -1840,6 +1841,10 @@ export interface Issue {
   /** "pull": a GitHub pull request, with its state in `pull`. */
   kind: "issue" | "pull";
   pull: IssuePull | null;
+  /** How a linked project's issue ended; "" otherwise. */
+  closed_as: "" | "fixed" | "declined";
+  /** A linked project's issue whose link was removed: it can't be answered or closed any more. */
+  link_gone: boolean;
 }
 
 export interface IssuePage {
@@ -1868,6 +1873,57 @@ export interface IssueDetail extends Issue {
   github_status: { status: string; sent: boolean; error: string } | null;
 }
 
+/** A linked project (#293): the managers of both pass bugs on to each other. */
+export interface IssueLink {
+  project_id: number;
+  name: string;
+  /** The source its reports have here, for the filter of the issue list. */
+  source_id: number;
+  created_by: string;
+  created_at: string;
+  /** The user owns both projects. */
+  can_remove: boolean;
+}
+
+export interface IssueLinks {
+  items: IssueLink[];
+  /** What the user may link with this project. */
+  candidates: { project_id: number; name: string }[];
+}
+
+export type IssueReportFilter = "open" | "closed" | "all";
+
+/** What this project reported to a linked one: its own copy. */
+export interface IssueReport {
+  id: number;
+  number: string;
+  project_name: string;
+  /** False: the link or the issue there is gone; the state is the last one known. */
+  linked: boolean;
+  title: string;
+  state: "open" | "accepted" | "in_progress" | "fixed" | "declined";
+  author: string;
+  /** The own ticket that waits for it. */
+  task_id: number | null;
+  task_number: number | null;
+  comment_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IssueReportDetail extends IssueReport {
+  body: string;
+  /** Names of the files sent along. */
+  files: string[];
+  comments: { id: number; own: boolean; author: string; body: string; files: string[]; created_at: string }[];
+}
+
+export interface IssueReportPage {
+  items: IssueReport[];
+  total: number;
+  counts: { open: number; closed: number };
+}
+
 export type IssueEvent = "accepted" | "in_progress" | "done";
 
 export interface IssueSettings {
@@ -1887,7 +1943,8 @@ export interface TaskIssue {
   number: string | null;
   url: string;
   source_name: string;
-  source_kind: IssueSource["kind"];
+  /** "project": a linked project (#293), never in the list of sources. */
+  source_kind: IssueSource["kind"] | "project";
 }
 
 /** What a support agent (#253) may look at or do, each off until given. */

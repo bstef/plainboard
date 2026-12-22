@@ -81,6 +81,14 @@ async def linked(session: AsyncSession, project_id: int) -> bool:
     return await session.scalar(select(IssueSource.id).where(*_live(), IssueSource.project_id == project_id).limit(1)) is not None
 
 
+async def menu_counts(session: AsyncSession, project_id: int) -> dict[str, int]:
+    """Whether the issues have something to show without any issue: linked projects and own reports."""
+    return {
+        "links": await session.scalar(select(func.count(IssueSource.id)).where(*_live(), IssueSource.project_id == project_id)) or 0,
+        "reports": await session.scalar(select(func.count(IssueReport.id)).where(IssueReport.project_id == project_id)) or 0,
+    }
+
+
 async def owned(session: AsyncSession, by: User | None) -> list[Project]:
     """The projects this person may link: those with owner rights."""
     if by is None:
@@ -437,12 +445,15 @@ async def tickets_gone(session: AsyncSession) -> int:
     return len(gone)
 
 
-async def removed(session: AsyncSession, issue: Issue) -> None:
-    """A person removes the issue there: an open report ends without a fix."""
+async def removed(session: AsyncSession, issue: Issue) -> int | None:
+    """A person removes the issue there: an open report ends without a fix. Returns the reporting project."""
     row = await _report_of(session, issue)
-    if row is not None and row.state not in CLOSED:
+    if row is None:
+        return None
+    if row.state not in CLOSED:
         session.add(IssueReportComment(report_id=row.id, own=False, author=row.target_name, body=REMOVED, files=[], delivered_at=utcnow()))
         await _set_state(session, row, "declined")
+    return row.project_id
 
 
 # --- the reporter's manager (orchestration/issues.py) -------------------------------------------------------------
