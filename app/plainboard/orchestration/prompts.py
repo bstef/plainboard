@@ -296,7 +296,9 @@ def team_roster(agents: list[Agent], me: Agent, repos_by_agent: dict[int, list[s
 def linked_projects_line(names: list[str]) -> str:
     return (
         f"Linked projects: {', '.join(names)}. Pass a bug you find in one of them on with report_bug: an issue there, and you hear of answers and the fix.\n"
-        "Theirs reach you as issues: reply_issue and close_issue always work on those."
+        "Theirs reach you as issues: reply_issue and close_issue always work on those.\n"
+        "Ask one of them a question (ask_project) only if your work really depends on it and your code, docs, notes and earlier answers (list_questions) don't tell: "
+        "the answer comes as an update. No bugs, status questions, greetings or news. Theirs come as updates: answer_project, once and briefly."
     )
 
 

@@ -546,6 +546,40 @@ class IssueReportComment(Base):
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime)  # an answer: the reporter's manager was told
 
 
+class LinkQuestion(Timestamps, Base):
+    """A question between the managers of linked projects (services/link_questions.py): this project's own copy, of one it
+    asked or received. It stays when the link or the other project is gone."""
+
+    __tablename__ = "link_questions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    source_id: Mapped[int | None] = mapped_column(ForeignKey("issue_sources.id", ondelete="SET NULL"), index=True)  # this project's side of the link
+    peer_id: Mapped[int | None] = mapped_column(ForeignKey("link_questions.id", ondelete="SET NULL"), index=True)  # the other project's copy
+    task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), index=True)  # the asker's ticket that waits for it
+    asked: Mapped[bool] = mapped_column(Boolean)  # False: received
+    project_name: Mapped[str] = mapped_column(String(200), default="")  # the other project
+    author: Mapped[str] = mapped_column(String(200), default="")
+    title: Mapped[str] = mapped_column(String(300))  # the question
+    body: Mapped[str] = mapped_column(Text, default="")  # its background
+    state: Mapped[str] = mapped_column(String(20), default="open")  # open | answered | closed (the link went first)
+    news: Mapped[str] = mapped_column(String(20), default="")  # asked | closed: its manager was not told yet
+    follow_ups: Mapped[int] = mapped_column(Integer, default=0)
+    answered_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class LinkQuestionMessage(Base):
+    """What came after the question: an answer or a follow-up."""
+
+    __tablename__ = "link_question_messages"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    question_id: Mapped[int] = mapped_column(ForeignKey("link_questions.id", ondelete="CASCADE"), index=True)
+    own: Mapped[bool] = mapped_column(Boolean)  # False: written by the other project
+    author: Mapped[str] = mapped_column(String(200), default="")
+    body: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime)  # this project's manager was told
+
+
 class AccessKey(Base):
     """A key that may read this PlainBoard's API and change nothing (services/access_keys.py):
     for a tool or a person that looks at how the agents work. Only the hash is stored."""

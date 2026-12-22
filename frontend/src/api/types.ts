@@ -1924,6 +1924,40 @@ export interface IssueReportPage {
   counts: { open: number; closed: number };
 }
 
+/** A question between the managers of this project and a linked one: this project's own copy. */
+export interface IssueQuestion {
+  id: number;
+  number: string;
+  /** Asked by this project; false: received. */
+  asked: boolean;
+  project_name: string;
+  /** False: the link or the other project is gone. */
+  linked: boolean;
+  title: string;
+  /** closed: the link went before an answer came. */
+  state: "open" | "answered" | "closed";
+  author: string;
+  /** The own ticket that waits for it. */
+  task_id: number | null;
+  task_number: number | null;
+  follow_ups: number;
+  created_at: string;
+  updated_at: string;
+  answered_at: string | null;
+}
+
+export interface IssueQuestionDetail extends IssueQuestion {
+  /** The question's background, may be empty. */
+  body: string;
+  messages: { id: number; kind: "answer" | "follow_up"; own: boolean; author: string; body: string; created_at: string }[];
+}
+
+export interface IssueQuestionPage {
+  items: IssueQuestion[];
+  total: number;
+  counts: { all: number; asked: number; received: number; open: number; answered: number; closed: number };
+}
+
 export type IssueEvent = "accepted" | "in_progress" | "done";
 
 export interface IssueSettings {

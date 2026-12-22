@@ -1294,6 +1294,45 @@ class IssueReportPage(BaseModel):
     counts: dict[str, int]  # open, closed
 
 
+class IssueQuestionOut(BaseModel):
+    """A question between the managers of this project and a linked one (#294): this project's own copy."""
+
+    id: int
+    number: str  # Q<id>, only in this project: the other one has its own number
+    asked: bool  # by this project; False: received
+    project_name: str  # the linked project
+    linked: bool  # False: the link or the project is gone
+    title: str  # the question
+    state: Literal["open", "answered", "closed"]  # closed: the link went before an answer came
+    author: str  # the asking agent, or the asking project's name
+    task_id: int | None  # the own ticket that waits for it (only of asked ones)
+    task_number: int | None = None
+    follow_ups: int
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+    answered_at: UTCDateTime | None  # the latest answer's; None while open
+
+
+class IssueQuestionMessage(BaseModel):
+    id: int
+    kind: Literal["answer", "follow_up"]
+    own: bool  # written by this project
+    author: str
+    body: str
+    created_at: UTCDateTime
+
+
+class IssueQuestionDetail(IssueQuestionOut):
+    body: str  # the question's background, may be empty
+    messages: list[IssueQuestionMessage]  # oldest first
+
+
+class IssueQuestionPage(BaseModel):
+    items: list[IssueQuestionOut]
+    total: int
+    counts: dict[str, int]  # all, asked, received, open, answered, closed
+
+
 class IssueSettingsIn(BaseModel):
     manager_notifications: IssueNotifications | None = None
     auto_reply: bool | None = None
