@@ -1383,6 +1383,7 @@ class Landing(Timestamps, Base):
     # Branches that failed together and are repaired together share a number: they are checked
     # again as that group, before anything new joins them.
     group_no: Mapped[int | None] = mapped_column(Integer)
+    quick_stops: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # combined quick checks in a row stopped by the time limit: no failures
     merged_at: Mapped[datetime | None] = mapped_column(DateTime)
     # It could not be merged: since when, and in which files while its author resolves that. Until it
     # is back, branches that change these files wait (landings.busy); once it is, it goes first.
@@ -1418,6 +1419,7 @@ class Train(Timestamps, Base):
     group_no: Mapped[int | None] = mapped_column(Integer)  # the repaired branches of a failed train (see Landing.group_no)
     size: Mapped[int] = mapped_column(Integer, default=0)  # branches on it
     check_seconds: Mapped[int] = mapped_column(Integer, default=0)
+    stopped_at: Mapped[datetime | None] = mapped_column(DateTime)  # PlainBoard stopped its quick check at the time limit
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
     # Its branches were pushed to the base branch before the checks (Repository.land_first): the
     # checks are those of the base branch at head_sha, and their result changes nothing about what landed.
