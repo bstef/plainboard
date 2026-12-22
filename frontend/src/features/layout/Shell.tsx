@@ -508,7 +508,7 @@ function ProjectWorkspace({
     (id) =>
       reachable.includes(id) &&
       (id !== "dashboards" || (dashboards.data?.length ?? 0) > 0) &&
-      (id !== "issues" || (!!issueCount && issueCount.total + issueCount.links + issueCount.reports > 0)),
+      (id !== "issues" || (!!issueCount && issueCount.total + issueCount.links + issueCount.reports + issueCount.questions > 0)),
   );
   // The inbox has its icon at the foot of the desktop sidebar, next to the settings; on phones it stays in the "…".
   const rare = [...MAIN.filter((id) => !(isDesktop ? main : PHONE_MAIN).includes(id)), ...RARE].filter(
