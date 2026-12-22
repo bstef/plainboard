@@ -69,6 +69,7 @@ from ..services import decisions as decision_service
 from ..services import docs as docs_service
 from ..services import docs_proposals
 from ..services import ideas as idea_service
+from ..services import issue_links
 from ..services import ticket_state
 from ..services import flow_log
 from ..services import jobs as job_service
@@ -2728,6 +2729,8 @@ async def _features(s: AsyncSession, project: Project) -> frozenset[str]:
     found = {registry.SEARCH} if await search_service.enabled(s, project) else set()
     if await s.scalar(select(DocSite.id).where(DocSite.project_id == project.id).limit(1)) is not None:
         found.add(registry.DOCS)
+    if await issue_links.linked(s, project.id):
+        found.add(registry.LINKS)
     return frozenset(found)
 
 

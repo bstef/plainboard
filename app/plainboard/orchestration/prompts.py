@@ -293,6 +293,13 @@ def team_roster(agents: list[Agent], me: Agent, repos_by_agent: dict[int, list[s
     return "\n".join(lines)
 
 
+def linked_projects_line(names: list[str]) -> str:
+    return (
+        f"Linked projects: {', '.join(names)}. Pass a bug you find in one of them on with report_bug: an issue there, and you hear of answers and the fix.\n"
+        "Theirs reach you as issues: reply_issue and close_issue always work on those."
+    )
+
+
 def pinned_notes_block(notes: list[Note]) -> str:
     """All pinned notes in full: never cut or hidden (the manager hears when they grow large, services/notes.py)."""
     if not notes:
@@ -366,6 +373,7 @@ SECTION_TITLES = {
     "secrets": "Secrets",
     "instructions": "Instructions",
     "team": "Team",
+    "linked_projects": "Linked projects",
     "people": "People",
     "pinned_notes": "Pinned notes",
     "own_notes": "Your own notes",
@@ -387,6 +395,7 @@ def system_prompt_sections(
     secrets: list[tuple[str, str]] | None = None,
     own_notes: list[AgentNote] | None = None,
     people: list[tuple[str, str]] | None = None,
+    linked: list[str] | None = None,
 ) -> dict[str, str]:
     """The system prompt as named sections (ordered), so changes can be detected per section."""
     my_repos = my_repos or []
@@ -428,6 +437,8 @@ def system_prompt_sections(
         sections["instructions"] = f"## Instructions\n{agent.instructions}"
     if roster := team_roster(team, agent, repos_by_agent):
         sections["team"] = f"## Team (list_agents for details)\n{roster}"
+    if linked and agent.is_manager:
+        sections["linked_projects"] = linked_projects_line(linked)
     if people:
         sections["people"] = people_line(people)
     if pinned:

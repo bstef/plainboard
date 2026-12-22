@@ -1162,6 +1162,8 @@ class IssueOut(BaseModel):
     updated_at: UTCDateTime
     kind: str = "issue"  # issue | pull
     pull: IssuePull | None = None
+    closed_as: str = ""  # a linked project's issue (source_kind project): fixed | declined
+    link_gone: bool = False  # ... whose link was removed: it can't be answered any more
 
 
 class IssueCommentOut(BaseModel):
@@ -1220,6 +1222,76 @@ class IssueAttentionIn(BaseModel):
 
 
 IssueNotifications = Literal["off", "inbox", "wake"]
+
+
+class IssueCloseIn(BaseModel):
+    reason: Literal["fixed", "declined"] = "fixed"
+    comment: str = Field(default="", max_length=65000)  # needed for declined: the reporting project hears why
+
+
+class IssueLinkIn(BaseModel):
+    project_id: int
+
+
+class IssueLinkOut(BaseModel):
+    """A linked project (#293, services/issue_links.py)."""
+
+    project_id: int
+    name: str
+    source_id: int  # the source its reports have here (the filter of the issue list)
+    created_by: str
+    created_at: UTCDateTime
+    can_remove: bool  # the asking person owns both projects
+
+
+class IssueLinkCandidate(BaseModel):
+    project_id: int
+    name: str
+
+
+class IssueLinksOut(BaseModel):
+    items: list[IssueLinkOut]
+    candidates: list[IssueLinkCandidate]  # what the asking person may link with this project
+
+
+class IssueReportOut(BaseModel):
+    """What this project reported to a linked one: its own copy."""
+
+    id: int
+    number: str  # R<id>, as the other project shows it
+    project_name: str  # the linked project
+    linked: bool  # False: the link, the project or the issue there is gone; the state is the last one known
+    title: str
+    state: Literal["open", "accepted", "in_progress", "fixed", "declined"]
+    author: str
+    task_id: int | None  # the own ticket it blocks
+    task_number: int | None = None
+    comment_count: int = 0
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+
+
+class IssueReportCommentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    own: bool  # False: an answer of the linked project
+    author: str
+    body: str
+    files: list[str]
+    created_at: UTCDateTime
+
+
+class IssueReportDetail(IssueReportOut):
+    body: str
+    files: list[str]  # names of the files sent along
+    comments: list[IssueReportCommentOut]
+
+
+class IssueReportPage(BaseModel):
+    items: list[IssueReportOut]
+    total: int
+    counts: dict[str, int]  # open, closed
 
 
 class IssueSettingsIn(BaseModel):

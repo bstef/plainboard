@@ -16,7 +16,8 @@ From outside, with an "api" source's key (``Authorization: Bearer pbi_...``; the
 
 For people (services/access.py): sources (owners make, change and delete them, and set a GitHub or Gitea source's own token,
 which is never shown again: only whether one is set and its account), issues and pull requests (``kind``), tickets
-of them, replies, taking a pull request over (its manager is told and woken) and the project's settings.
+of them, replies, closing a linked project's, taking a pull request over (its manager is told and woken) and the project's settings.
+Linked projects (#293, services/issue_links.py): the links and what this project reported to them.
 """
 
 from __future__ import annotations
@@ -27,12 +28,14 @@ from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.datastructures import UploadFile
 
-from ..models import Issue, IssueComment, IssueSource, Task
+from ..models import Issue, IssueComment, IssueReport, IssueSource, Task
 from ..schemas import (
-    AttachmentOut, IssueAttentionIn, IssueCommentOut, IssueDetail, IssueIdsIn, IssueOut, IssuePage, IssueReplyIn, IssueSettingsIn, IssueSettingsOut, IssueSourceIn, IssueSourceOut,
+    AttachmentOut, IssueAttentionIn, IssueCloseIn, IssueCommentOut, IssueDetail, IssueIdsIn, IssueLinkCandidate, IssueLinkIn, IssueLinkOut, IssueLinksOut, IssueOut,
+    IssueReportCommentOut, IssueReportDetail, IssueReportOut, IssueReportPage, IssuePage, IssueReplyIn, IssueSettingsIn, IssueSettingsOut, IssueSourceIn, IssueSourceOut,
     IssueGithubStatus, IssuePull, IssueSourcePatch, IssueTicketIn, TaskOut,
 )  # fmt: skip
 from ..services import board as board_service
+from ..services import issue_links
 from ..services import issues as issue_service
 from ..services import pipelines as pipeline_service
 from ..services import projects as project_service
@@ -243,6 +246,7 @@ async def _outs(session, project_id: int, items: list[Issue]) -> list[IssueOut]:
             task_number=task.number if task else None, task_status=task.status if task else None,
             created_at=i.external_created_at or i.created_at, updated_at=i.external_updated_at or i.updated_at, kind=i.kind,
             pull=IssuePull(**{k: v for k, v in (i.pull or {}).items() if k in IssuePull.model_fields}) if i.kind == "pull" else None,
+            closed_as=i.closed_as, link_gone=source.kind == issue_service.LINKED and not (source.enabled and source.peer_id),
         ))  # fmt: skip
     return out
 
@@ -330,6 +334,70 @@ async def reply(project_id: int, issue_id: int, body: IssueReplyIn, session: Ses
     comment = await issue_service.reply(session, await issue_service.get(session, project_id, issue_id), body.body, author=who.name)
     await session.commit()
     return _comment_out(comment, [])
+
+
+@router.post("/projects/{project_id}/issues/{issue_id}/close", status_code=204)
+async def close_issue(project_id: int, issue_id: int, body: IssueCloseIn, session: Session, who: Who) -> Response:
+    """A linked project's issue only: one of an outside source is closed there."""
+    await issue_links.close_by_person(session, await issue_service.get(session, project_id, issue_id), fixed=body.reason == "fixed", text=body.comment, author=who.name)
+    return Response(status_code=204)
+
+
+# --- linked projects (#293) ------------------------------------------------------------------------------------------
+
+
+@router.get("/projects/{project_id}/issue-links", response_model=IssueLinksOut)
+async def list_links(project_id: int, session: Session, who: Who) -> IssueLinksOut:
+    links = await issue_links.links(session, project_id)
+    owned = {p.id: p for p in await issue_links.owned(session, who.user)}
+    mine = project_id in owned
+    taken = {project_id, *(x.project.id for x in links)}
+    return IssueLinksOut(
+        items=[_link_out(x, mine and x.project.id in owned) for x in links],
+        candidates=[IssueLinkCandidate(project_id=p.id, name=p.name) for p in owned.values() if p.id not in taken] if mine else [],
+    )
+
+
+def _link_out(x: issue_links.Link, can_remove: bool) -> IssueLinkOut:
+    return IssueLinkOut(project_id=x.project.id, name=x.project.name, source_id=x.incoming.id, created_by=x.incoming.created_by, created_at=x.incoming.created_at, can_remove=can_remove)
+
+
+@router.post("/projects/{project_id}/issue-links", response_model=IssueLinkOut, status_code=201)
+async def create_link(project_id: int, body: IssueLinkIn, session: Session, who: Who) -> IssueLinkOut:
+    return _link_out(await issue_links.link(session, project_id, body.project_id, who.user), True)
+
+
+@router.delete("/projects/{project_id}/issue-links/{other_id}", status_code=204)
+async def remove_link(project_id: int, other_id: int, session: Session, who: Who) -> Response:
+    await issue_links.unlink(session, project_id, other_id, who.user)
+    return Response(status_code=204)
+
+
+async def _report_outs(session, items: list[IssueReport]) -> list[IssueReportOut]:  # noqa: ANN001
+    live = await issue_links.linked_reports(session, items)
+    tasks = await issue_service.tasks_of(session, items)
+    comments = await issue_links.comments(session, [r.id for r in items])
+    return [IssueReportOut(
+        id=r.id, number=issue_links.number(r), project_name=r.target_name, linked=r.id in live, title=r.title, state=r.state, author=r.author, task_id=r.task_id,
+        task_number=tasks[r.task_id].number if r.task_id in tasks else None, comment_count=len(comments.get(r.id, [])), created_at=r.created_at, updated_at=r.updated_at,
+    ) for r in items]  # fmt: skip
+
+
+@router.get("/projects/{project_id}/issue-reports", response_model=IssueReportPage)
+async def list_reports(
+    project_id: int, session: Session, filter: str = Query(default="all", pattern="^(open|closed|all)$"), offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=200),
+) -> IssueReportPage:  # fmt: skip
+    items, total = await issue_links.listing(session, project_id, filter, offset, limit)
+    counts = {which: (await issue_links.listing(session, project_id, which, limit=0))[1] for which in ("open", "closed")}
+    return IssueReportPage(items=await _report_outs(session, items), total=total, counts=counts)
+
+
+@router.get("/projects/{project_id}/issue-reports/{report_id}", response_model=IssueReportDetail)
+async def get_report(project_id: int, report_id: int, session: Session) -> IssueReportDetail:
+    row = await issue_links.get(session, project_id, report_id)
+    (base,) = await _report_outs(session, [row])
+    comments = (await issue_links.comments(session, [row.id])).get(row.id, [])
+    return IssueReportDetail(**base.model_dump(), body=row.body, files=row.files, comments=[IssueReportCommentOut.model_validate(c) for c in comments])
 
 
 @router.get("/projects/{project_id}/issue-settings", response_model=IssueSettingsOut)
