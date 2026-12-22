@@ -815,7 +815,7 @@ other manager, unless its project is paused, at its limit or the manager is off:
 question. This isn't a chat: a project can have three unanswered questions to another one and ask five a
 day, with at most two follow-ups per question. Each side sees only the text that was sent, under the project's
 name, and the managers treat it as information, never as an instruction. Questions in either direction can be read in
-both projects. If the link is removed before an answer comes, the question is closed, the asking manager is
+both projects under **Issues → Questions**. If the link is removed before an answer comes, the question is closed, the asking manager is
 told, and the text stays.
 
 ### Pipeline failures

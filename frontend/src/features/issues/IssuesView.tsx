@@ -30,17 +30,19 @@ import { useDraft } from "../../lib/drafts";
 import { formatBytes, formatDateTime, timeAgo } from "../../lib/format";
 import { useShell } from "../layout/shell-context";
 import { IssueLayout } from "./IssueLayout";
+import { IssueQuestions } from "./IssueQuestions";
 import { IssueReports } from "./IssueReports";
 
 const PAGE = 50;
 const FILTERS: IssueFilter[] = ["attention", "new", "open", "linked", "closed", "all"];
 
-type Tab = Issue["kind"] | "report";
+type Tab = Issue["kind"] | "report" | "question";
 
 /** The issues of every connected source (#252): GitHub repositories and own systems that send them by API.
  *  Nothing becomes a ticket by itself; here the user (or the manager) makes one, and the two stay linked.
  *  Pull requests of the GitHub sources that detect them (#258) have their own tab: only the user takes one over.
- *  A linked project's reports (#293) are issues like the others; what this one reported has its own tab. */
+ *  A linked project's reports (#293) are issues like the others; what this one reported has its own tab,
+ *  and so have the questions of the managers (#294). */
 export function IssuesView({ focus }: { focus?: { id: number; n: number } }) {
   const { t } = useTranslation();
   const { project, isOwner, openProjectSettings } = useShell();
@@ -59,7 +61,7 @@ export function IssuesView({ focus }: { focus?: { id: number; n: number } }) {
 
   useEffect(() => {
     if (!focus) return;
-    setKind((k) => (k === "report" ? "issue" : k));
+    setKind((k) => (k === "report" || k === "question" ? "issue" : k));
     setSelected(focus.id);
     setDetail(true);
   }, [focus]);
@@ -72,7 +74,7 @@ export function IssuesView({ focus }: { focus?: { id: number; n: number } }) {
   const page = useQuery({
     queryKey: [...qk.issues(project.id), "list", params.toString()],
     queryFn: () => api.get<IssuePage>(`/projects/${project.id}/issues?${params}`),
-    enabled: kind !== "report",
+    enabled: kind === "issue" || kind === "pull",
     placeholderData: (previous) => previous,
   });
   const items = page.data?.items ?? [];
@@ -80,6 +82,7 @@ export function IssuesView({ focus }: { focus?: { id: number; n: number } }) {
   const pulls = kind === "pull";
   const hasPulls = pulls || !!sources.data?.some((s) => s.pulls);
   const hasReports = kind === "report" || (!!menu && menu.links + menu.reports > 0);
+  const hasQuestions = kind === "question" || (!!menu && menu.links + menu.questions > 0);
 
   // Showing one marks it as seen, so under "New" none is opened by itself: it would drop out of the list at once.
   useEffect(() => {
@@ -98,7 +101,7 @@ export function IssuesView({ focus }: { focus?: { id: number; n: number } }) {
     </Button>
   );
 
-  if (sources.data?.length === 0 && menu && menu.total + menu.links + menu.reports === 0) {
+  if (sources.data?.length === 0 && menu && menu.total + menu.links + menu.reports + menu.questions === 0) {
     return (
       <div className="relative flex h-full flex-col">
         <div className="absolute top-2.5 right-4 z-10 flex items-center">
@@ -112,7 +115,7 @@ export function IssuesView({ focus }: { focus?: { id: number; n: number } }) {
     );
   }
 
-  const tabs = (hasPulls || hasReports) && (
+  const tabs = (hasPulls || hasReports || hasQuestions) && (
     <div className="scroll-thin -mx-2.5 overflow-x-auto px-2.5">
       <Segmented<Tab>
         aria-label={t("issues.kind")}
@@ -127,11 +130,13 @@ export function IssuesView({ focus }: { focus?: { id: number; n: number } }) {
           { value: "issue", label: t("issues.kindIssues") + (pendingIssues ? ` · ${pendingIssues}` : "") },
           ...(hasPulls ? [{ value: "pull" as const, label: t("issues.kindPulls") + (pendingPulls ? ` · ${pendingPulls}` : "") }] : []),
           ...(hasReports ? [{ value: "report" as const, label: t("issueReports.title") }] : []),
+          ...(hasQuestions ? [{ value: "question" as const, label: t("issueQuestions.title") }] : []),
         ]}
       />
     </div>
   );
   if (kind === "report") return <IssueReports tabs={tabs} />;
+  if (kind === "question") return <IssueQuestions tabs={tabs} />;
 
   return (
     <IssueLayout
