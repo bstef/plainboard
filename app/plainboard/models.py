@@ -409,9 +409,12 @@ class IssueSource(Timestamps, Base):
     that sends issues with this source's key (``POST /api/v1/issues``) and reads PlainBoard's answers back."""
 
     __tablename__ = "issue_sources"
+    __table_args__ = (Index("uq_issue_sources_project_id_peer_id", "project_id", "peer_id", unique=True),)
     id: Mapped[int] = mapped_column(primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
-    kind: Mapped[str] = mapped_column(String(20))  # github | gitea | api
+    kind: Mapped[str] = mapped_column(String(20))  # github | gitea | api | project (a linked one, services/issue_links.py)
+    # project: the linked project, whose reports arrive here. None: that project is gone.
+    peer_id: Mapped[int | None] = mapped_column(ForeignKey("projects.id", ondelete="SET NULL"), index=True)
     name: Mapped[str] = mapped_column(String(200), default="")
     repo: Mapped[str] = mapped_column(String(200), default="")  # github, gitea: owner/name
     base_url: Mapped[str] = mapped_column(String(300), default="", server_default="")  # gitea: its installation, one an admin trusts (#283)
@@ -472,6 +475,7 @@ class Issue(Timestamps, Base):
     task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), index=True)
     task_status: Mapped[str] = mapped_column(String(20), default="")  # the ticket's status the source last heard of
     assigned_at: Mapped[datetime | None] = mapped_column(DateTime)  # PlainBoard set itself as its assignee
+    closed_as: Mapped[str] = mapped_column(String(10), default="", server_default="")  # of a linked project: fixed | declined
 
 
 class IssueComment(Base):
@@ -506,6 +510,40 @@ class IssueEvent(Base):
     done_at: Mapped[datetime | None] = mapped_column(DateTime)
     tries: Mapped[int] = mapped_column(Integer, default=0)
     error: Mapped[str] = mapped_column(String(300), default="")
+
+
+class IssueReport(Timestamps, Base):
+    """What a project reported to a linked one (services/issue_links.py): the reporter's own copy, the only thing it
+    ever reads. It stays when the link, the issue over there or the other project is gone."""
+
+    __tablename__ = "issue_reports"
+    id: Mapped[int] = mapped_column(primary_key=True)  # the issue's external id over there: R<id>
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)  # the reporter
+    source_id: Mapped[int | None] = mapped_column(ForeignKey("issue_sources.id", ondelete="SET NULL"), index=True)  # where it arrived
+    issue_id: Mapped[int | None] = mapped_column(ForeignKey("issues.id", ondelete="SET NULL"), index=True)  # the issue there
+    task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), index=True)  # the reporter's ticket it blocks
+    target_name: Mapped[str] = mapped_column(String(200), default="")
+    author: Mapped[str] = mapped_column(String(200), default="")
+    title: Mapped[str] = mapped_column(String(300))
+    body: Mapped[str] = mapped_column(Text, default="")
+    files: Mapped[list[str]] = mapped_column(JSON, default=list)  # names of the files sent along
+    state: Mapped[str] = mapped_column(String(20), default="open")  # open | accepted | in_progress | fixed | declined
+    news: Mapped[str] = mapped_column(String(20), default="")  # fixed | declined | reopened: its manager was not told yet
+    reopened: Mapped[int] = mapped_column(Integer, default=0)  # how often the reporter said it is not fixed
+
+
+class IssueReportComment(Base):
+    """A comment of a report: the reporter's own, or an answer written for it."""
+
+    __tablename__ = "issue_report_comments"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    report_id: Mapped[int] = mapped_column(ForeignKey("issue_reports.id", ondelete="CASCADE"), index=True)
+    own: Mapped[bool] = mapped_column(Boolean)
+    author: Mapped[str] = mapped_column(String(200), default="")
+    body: Mapped[str] = mapped_column(Text, default="")
+    files: Mapped[list[str]] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime)  # an answer: the reporter's manager was told
 
 
 class AccessKey(Base):

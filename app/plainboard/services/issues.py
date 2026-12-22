@@ -22,6 +22,10 @@ from templates when an issue is taken up, worked on and done; PlainBoard as the 
 on it; and the manager's tools that reply or assign. A person's reply in the UI is always sent. GitHub gets these
 writes through an outbox (``IssueEvent``) the watcher works off: an outage of GitHub or a source never stops anything.
 
+A linked project (#293) is a source of kind "project": its reports arrive inside the app and everything written back
+goes to the reporter's own copy at once, never through the outbox (services/issue_links.py). The settings above are
+about the outside world and neither block nor trigger anything there; its ticket going done closes the issue as fixed.
+
 Pull requests (#258) are read too where a GitHub source wants them (``IssueSource.pulls``, off by default): an
 ``Issue`` of kind "pull" with its branches, merge and check state (``Issue.pull``) and its comments and reviews. The
 manager hears of new ones and of their changes (merged, closed, checks passed or failing) in the same note. A person
@@ -52,7 +56,7 @@ from ..models import Assignment, Attachment, Issue, IssueComment, IssueEvent, Is
 from ..schemas import TaskCreate
 from ..security import decrypt, encrypt
 from . import board as board_service
-from . import flow_log
+from . import flow_log, issue_links
 from .docs_public import RateLimit
 from .errors import NotFound, ServiceError
 from . import settings as settings_service
@@ -64,6 +68,7 @@ log = logging.getLogger(__name__)
 
 KINDS = ("github", "gitea", "api")
 POLLED = ("github", "gitea")  # read by the watcher, written through the outbox
+LINKED = "project"  # a linked project (services/issue_links.py): not connected here, never in the lists of sources
 LABELS = {"github": "GitHub", "gitea": "Gitea"}
 PREFIX = "pbi_"  # PlainBoard, issues: an api source's key
 WEBHOOK_PREFIX = "pbw_"
@@ -160,12 +165,13 @@ def render(template: str, issue: Issue, task: Task | None) -> str:
 
 
 async def sources(session: AsyncSession, project_id: int) -> list[IssueSource]:
-    return list(await session.scalars(select(IssueSource).where(IssueSource.project_id == project_id).order_by(IssueSource.id)))
+    """The connected ones (linked projects: issue_links.links)."""
+    return list(await session.scalars(select(IssueSource).where(IssueSource.project_id == project_id, IssueSource.kind != LINKED).order_by(IssueSource.id)))
 
 
 async def get_source(session: AsyncSession, project_id: int, source_id: int) -> IssueSource:
     source = await session.get(IssueSource, source_id)
-    if source is None or source.project_id != project_id:
+    if source is None or source.project_id != project_id or source.kind == LINKED:
         raise NotFound("Issue source not found")
     return source
 
@@ -339,6 +345,7 @@ async def remove(session: AsyncSession, project_id: int, issue_id: int) -> None:
         removed = {k: v for k, v in (source.removed or {}).items() if k != issue.external_id}
         removed[issue.external_id] = utcnow().isoformat()
         source.removed = dict(list(removed.items())[-MAX_REMOVED:])
+    await issue_links.removed(session, issue)
     task_ids = await _remove(session, [issue], source, "was removed from PlainBoard")
     await session.commit()
     for task_id in task_ids:
@@ -700,7 +707,7 @@ async def tasks_of(session: AsyncSession, issues: Sequence[Issue]) -> dict[int, 
 
 
 async def source_names(session: AsyncSession, project_id: int) -> dict[int, IssueSource]:
-    return {s.id: s for s in await sources(session, project_id)}
+    return {s.id: s for s in await session.scalars(select(IssueSource).where(IssueSource.project_id == project_id).order_by(IssueSource.id))}
 
 
 async def set_attention(session: AsyncSession, project_id: int, issue_id: int, pending: bool) -> None:
@@ -787,7 +794,9 @@ async def to_ticket(
     await _event(session, issue, source, "ticket", {"ticket": {"number": task.number, "status": task.status}})
     await _github_status(session, issue, source, task.status)
     project = await session.get(Project, project_id)
-    if text := template_text(settings(project), issue, "accepted", task):
+    if source.kind == LINKED:
+        await issue_links.follow(session, issue, task)
+    elif text := template_text(settings(project), issue, "accepted", task):
         await reply(session, issue, text, author="PlainBoard")
     await session.commit()
     await board_service.publish_task(session, task)
@@ -837,6 +846,7 @@ async def unlink(session: AsyncSession, project_id: int, issue_id: int) -> None:
         issue.attention_since = None
         require_attention(issue)
     await session.commit()
+    await issue_links.tell_state(session, issue)
     await board_service.publish_task_id(session, task_id)
     publish(project_id)
 
@@ -845,7 +855,10 @@ async def unlink(session: AsyncSession, project_id: int, issue_id: int) -> None:
 
 
 async def _event(session: AsyncSession, issue: Issue, source: IssueSource, kind: str, data: dict[str, Any]) -> IssueEvent | None:
-    """An event for the source: GitHub and Gitea only get comments, assignees and (GitHub) issue statuses (the rest has no place there)."""
+    """An event for the source: GitHub and Gitea only get comments, assignees and (GitHub) issue statuses (the rest has no place there).
+    A linked project needs none: its copy is changed at once (issue_links)."""
+    if source.kind == LINKED:
+        return None
     if source.kind in POLLED and kind not in ("comment", "assigned", "status"):
         return None
     event = IssueEvent(project_id=issue.project_id, source_id=source.id, issue_id=issue.id, kind=kind, data=data)
@@ -855,13 +868,16 @@ async def _event(session: AsyncSession, issue: Issue, source: IssueSource, kind:
 
 
 async def reply(session: AsyncSession, issue: Issue, body: str, *, author: str = "") -> IssueComment:
-    """A comment PlainBoard sends to the issue's source (through the outbox)."""
+    """A comment PlainBoard sends to the issue's source (through the outbox; to a linked project at once)."""
     body = body.strip()[:MAX_BODY]
     if not body:
         raise ServiceError("A reply needs a text.", 422)
     source = await session.get(IssueSource, issue.source_id)
     assert source is not None
     comment = IssueComment(issue_id=issue.id, author=author[:200], body=body, outgoing=True)
+    if source.kind == LINKED:
+        await issue_links.answer(session, issue, source, comment)
+        return comment
     session.add(comment)
     await session.flush()
     await _event(session, issue, source, "comment", {"comment_id": comment.id, "body": body, "author": comment.author})
@@ -909,18 +925,22 @@ CLOSE_REASONS = ("completed", "not_planned")
 async def close(session: AsyncSession, issue: Issue, *, reason: str = "completed", text: str = "", author: str = "", transport: httpx.AsyncBaseTransport | None = None) -> None:
     """The manager closes an issue of a GitHub (or Gitea) source at once (#266), with its token, an optional closing comment
     first; GitHub's refusal comes back as a ServiceError. A pull request is closed without a merge and without a
-    comment (PlainBoard writes nothing to it but its templates). Api sources (no state to set) are refused."""
+    comment (PlainBoard writes nothing to it but its templates). Api sources (no state to set) are refused. A linked
+    project's issue closes here, and its reporter hears it."""
     what = _what(issue)
     if issue.kind == "pull" and text.strip():
         raise ServiceError("A pull request is closed without a comment: nothing of yours is written to it or its author.", 422)
     source = await session.get(IssueSource, issue.source_id)
     assert source is not None
-    if source.kind not in POLLED:
+    if source.kind not in (*POLLED, LINKED):
         raise ServiceError(f"{what} {issue.id} comes from the api source {source.name!r}: PlainBoard cannot close it there (its own system closes it).")
     if issue.state != "open":
         raise ServiceError(f"{what} {issue.id} is already {'merged' if (issue.pull or {}).get('merged') else issue.state}.")
     if reason not in CLOSE_REASONS:
         raise ServiceError(f"The reason is one of {', '.join(CLOSE_REASONS)}.", 422)
+    if source.kind == LINKED:
+        await issue_links.close(session, issue, source, fixed=reason == "completed", text=text, author=author)
+        return
     number, text, now = issue.number or issue.external_id, text.strip()[:MAX_BODY], utcnow()
     try:
         async with await client(session, source, transport) as gh:
@@ -1234,9 +1254,15 @@ async def follow_tickets(session: AsyncSession) -> int:
     """Linked tickets whose status changed: the source hears it, with a template reply if the project wants one;
     and PlainBoard becomes the assignee once an agent works on it (if wanted). Returns how many changed."""
     rows = (await session.execute(select(Issue, Task).join(Task, Task.id == Issue.task_id).where(Issue.task_id.is_not(None)))).all()
-    changed = 0
+    changed = await issue_links.tickets_gone(session)
     conf_of: dict[int, dict[str, Any]] = {}
+    linked = set(await session.scalars(select(IssueSource.id).where(IssueSource.kind == LINKED)))
     for issue, task in rows:
+        if issue.source_id in linked:
+            if task.status != issue.task_status:
+                await issue_links.follow(session, issue, task)
+                changed += 1
+            continue
         if issue.project_id not in conf_of:
             project = await session.get(Project, issue.project_id)
             conf_of[issue.project_id] = settings(project)
