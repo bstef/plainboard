@@ -1,5 +1,6 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { api } from "./client";
+import { mergeNewest } from "./conversation";
 import type {
   Account,
   Limits,
@@ -186,18 +187,21 @@ export const useTodos = (agentId: number, state: TodoState) =>
   });
 export const useOwnNotes = (agentId: number) =>
   useQuery({ queryKey: qk.ownNotes(agentId), queryFn: () => api.get<OwnNote[]>(`/agents/${agentId}/notes`) });
+/** The chats whose reader is further up, among older messages. */
+export const readingUp = new Set<number>();
+
 export function useConversation(agentId: number | null) {
   const qc = useQueryClient();
   return useQuery({
     queryKey: qk.conversation(agentId ?? 0),
     queryFn: async () => {
-      const fresh = await api.get<Conversation>(`/agents/${agentId}/conversation`);
-      // A refetch (reconnect, back to the chat) brings the newest page only: the older pages one has
-      // scrolled up to stay, or the message one reads would vanish from under one's eyes.
-      const cur = qc.getQueryData<Conversation>(qk.conversation(agentId ?? 0));
-      const first = fresh.messages[0]?.id;
-      if (!cur || cur.id !== fresh.id || first === undefined || !cur.messages.some((m) => m.id === first)) return fresh;
-      return { ...fresh, messages: [...cur.messages.filter((m) => m.id < first), ...fresh.messages], has_more: cur.has_more };
+      const id = agentId ?? 0;
+      const current = () => qc.getQueryData<Conversation>(qk.conversation(id));
+      const before = current()?.messages ?? [];
+      const fresh = await api.get<Conversation>(`/agents/${id}/conversation`);
+      return mergeNewest(fresh, before, current, () => readingUp.has(id), (beforeId) =>
+        api.get<Conversation>(`/agents/${id}/conversation?before_id=${beforeId}&limit=200`),
+      );
     },
     enabled: agentId !== null,
   });
