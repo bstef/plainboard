@@ -2126,6 +2126,13 @@ class RunManager:
         fresh_session = spec.resume_session_id is None
         async with self._sm() as s:
             conv = await agent_service.conversation_for(s, ctx.agent_id)
+            is_manager = await s.scalar(select(Agent.is_manager).where(Agent.id == ctx.agent_id))
+            named: dict[str, str] = {}  # the manager's @names -> the last text with them
+
+            async def mention(text: str, only: set[str] | None = None) -> None:
+                author = await mention_service.agent_name(s, ctx.agent_id)
+                await mention_service.record(s, ctx.project_id, text, kind="chat", author=author, task_id=ctx.task_id, agent_id=ctx.agent_id, only=only)
+
             base = {"agent_id": ctx.agent_id, "conversation_id": conv.id, "run_id": ctx.run_id}
             async for event in self._events(spec, outcome, ctx.project_id):
                 if event.type == "text_delta":
@@ -2138,10 +2145,11 @@ class RunManager:
                 elif event.type == "assistant_text":
                     outcome.last_text = event.text
                     msg = await self._add_message(s, ctx, conv.id, role="assistant", kind="text", content=ctx.redact(event.text))
-                    if mention_service.usernames(msg.content):
-                        await mention_service.record(
-                            s, ctx.project_id, msg.content, kind="chat", author=await mention_service.agent_name(s, ctx.agent_id), task_id=ctx.task_id, agent_id=ctx.agent_id
-                        )
+                    if names := mention_service.usernames(msg.content):
+                        if is_manager:
+                            named.update(dict.fromkeys(names, msg.content))
+                        else:
+                            await mention(msg.content)
                 elif event.type == "tool_use":
                     meta = {"name": event.name, "tool_use_id": event.id, "input": truncate(ctx.redact(json.dumps(event.input, ensure_ascii=False)), 1500)}
                     if code := tool_code.code_meta(event.name, event.input, ctx.redact):
@@ -2189,6 +2197,9 @@ class RunManager:
                     outcome.result = event
                 elif event.type == "error":
                     outcome.error, outcome.cancelled = event.message, event.cancelled
+            # Once per person and turn, with the answer rather than the interim message before it (#295).
+            for text in dict.fromkeys(named.values()):
+                await mention(text, {name for name, last in named.items() if last == text})
         return outcome
 
     async def _switch_account(self, spec: RunSpec, ctx: RunContext, outcome: Outcome) -> RunSpec | None:
