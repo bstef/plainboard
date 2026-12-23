@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from plainboard_protocol.builds import BuildEnvironment, BuilderLimits, BuildPackSpec, BuildSpec
+from plainboard_protocol.builds import BuildEnvironment, BuilderLimits, BuildPackSpec, BuildPlace, BuildSpec
 
 from plainboard_runner import build_source, trains
 from plainboard_runner.builder import checkout, config, engine, output, space
@@ -229,6 +229,107 @@ async def test_a_build_runs_on_the_sent_code_and_the_next_one_stays_warm(bench):
     assert bench.engine.status().warm == {1: ["checks"]}
 
 
+async def test_a_build_finds_the_refs_and_submodules_of_the_clone(bench, tmp_path):
+    allow = ["-c", "protocol.file.allow=always"]
+    deep, lib, work = tmp_path / "deep", tmp_path / "lib", bench.work
+    for repository in (deep, lib):
+        repository.mkdir()
+        git(repository, "init", "-q")
+    commit(deep, {"d.txt": "deep\n"})
+    git(lib, *allow, "submodule", "--quiet", "add", str(deep), "in ner")
+    commit(lib, {"l.txt": "lib 1\n", ".gitignore": "out\n"})
+    git(lib, "tag", "-a", "v1", "-m", "v1")
+    commit(work, {"a.txt": "a\n"})
+    git(work, "tag", "-a", "r1", "-m", "r1")
+    git(work, "tag", "content", git(work, "rev-parse", "HEAD:a.txt"))  # a tag of a file
+    git(work, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(work, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    git(work, "remote", "add", "origin", "https://someone:t0ken@example.com/x/y.git")
+    git(work, "config", "http.https://example.com/.extraHeader", "Authorization: Basic t0ken")
+    git(work, *allow, "submodule", "--quiet", "add", str(lib), "libs/one")
+    git(work, *allow, "submodule", "--quiet", "add", str(lib), "libs/absent")
+    git(work, *allow, "submodule", "--quiet", "update", "--init", "--recursive", "libs/one")
+    git(work, "submodule", "--quiet", "deinit", "-f", "libs/absent")
+    first = commit(work, {"b.txt": "b\n"})
+
+    async def build(sha: str, command: str, slot: str = "checks"):
+        code = await build_source.describe(BuildPlace(commit=sha, train="t1"))
+        assert not code.problem and "t0ken" not in code.model_dump_json()
+        sent = 0
+        for path, one in [("", code), *((s.path, s) for s in code.submodules)]:
+            heads = await bench.engine.heads(1, 7, one.wanted(), path)
+            missing = [x for x in one.wanted() if x not in heads.have]
+            if missing:
+                await bench.engine.receive(1, 7, one.commit, await build_source.pack(BuildPackSpec(commit=one.commit, more=missing, have=heads.have, train="t1", submodule=path or None)), path)
+                sent += len(missing)
+        bench.count += 1
+        source = {"repository": 7, "folder": "api", **code.model_dump(exclude={"problem"})}
+        spec = BuildSpec(id=f"{bench.count:08x}", project=1, slot=slot, sources=[source], cwd="api", command="set -e\n" + command, memory_mb=512)
+        await bench.engine.start(spec)
+        state = await bench.until(spec.id)
+        assert (state.end, state.exit_code) == ("exited", 0), bench.output(spec.id)
+        return bench.output(spec.id).splitlines(), sent
+
+    show = "git for-each-ref --format='%(refname) %(objectname) %(symref)'; git symbolic-ref HEAD; git describe; git diff --stat origin/main... | tail -1; git status --porcelain"
+    show += "; cat 'libs/one/in ner/d.txt'; git -C libs/one describe; git submodule status --recursive; git remote get-url origin; ls libs/absent"
+    said, _ = await build(first, show + "; git submodule --quiet update --init libs/one; echo warm > libs/one/out; echo junk > libs/one/junk; echo x > libs/absent/x")
+    here = subprocess.run(["sh", "-c", show], cwd=work, capture_output=True, text=True).stdout.replace("someone:t0ken@", "").splitlines()
+    assert said == here and "refs/heads/main" in said and "deep" in said and "v1" in said
+    assert "t0ken" not in "".join(p.read_text(errors="replace") for p in config.ROOT.rglob("*") if p.is_file() and not p.is_symlink())
+
+    # Refs move and go, the submodule goes on: only that is sent, and what git ignores in it stays.
+    git(work, "tag", "-d", "r1")
+    git(work, "tag", "r2")
+    git(work, "checkout", "-q", "-b", "other")
+    third = commit(work / "libs" / "one", {"l.txt": "lib 2\n"})
+    commit(work, {})
+    git(work, "update-ref", "refs/remotes/origin/main", "main")
+    git(work, "checkout", "-q", "--detach")
+    second = git(work, "rev-parse", "HEAD")
+    said, sent = await build(second, "git tag; git rev-parse origin/main main; git symbolic-ref HEAD || echo detached; cat libs/one/l.txt libs/one/out; ls libs/one libs/absent; git status --porcelain")
+    assert said == ["content", "r2", first, first, "fatal: ref HEAD is not a symbolic ref", "detached", "lib 2", "warm", "libs/absent:", "", "libs/one:", "in ner", "l.txt", "out"]
+    assert sent == 2 and third  # the two new commits
+    assert (await build(second, "true"))[1] == 0
+    git(work, "rm", "-q", "-f", "libs/one")
+    said, _ = await build(commit(work, {"libs/one": "a file now\n"}), "cat libs/one; git status --porcelain")
+    assert said == ["a file now"]
+
+
+async def test_what_a_server_cannot_have_is_said_before_the_build(bench):
+    sha = commit(bench.work, {"a.bin": "x", "sub/.gitattributes": "*.bin filter=crypt\n"})
+    place = BuildPlace(commit=sha, train="t1")
+    assert not (await build_source.describe(place)).problem  # here too the files are as git has them
+    git(bench.work, "config", "filter.crypt.smudge", "cat")
+    assert "crypt" in (await build_source.describe(place)).problem
+    git(bench.work, "config", "--unset", "filter.crypt.smudge")
+    (bench.work / ".git" / "shallow").write_text(sha + "\n")
+    assert "shallow" in (await build_source.describe(place)).problem
+
+
+async def test_git_asking_for_a_sign_in_is_no_result_of_the_code(bench):
+    sha = commit(bench.work, {"a.txt": "x"})
+    await bench.send(sha)
+    ask = "printf 'protocol=https\\nhost=example.com\\n\\n' | setsid git credential fill"
+    state = await bench.until(await bench.start(sha, f"{ask} || exit 7"))
+    assert state.end == "access" and state.exit_code is None
+    state = await bench.until(await bench.start(sha, f"{ask} || true"))
+    assert (state.end, state.exit_code) == ("exited", 0)
+    state = await bench.until(await bench.start(sha, "git commit -q --allow-empty -m made && exit 7"))
+    assert (state.end, state.exit_code) == ("exited", 7)
+
+
+def test_an_address_is_told_without_its_sign_in():
+    told = {
+        "https://user:pw@example.com:8443/a/b.git?token=x": "https://example.com:8443/a/b.git",
+        "https://ghp_token@github.com/a/b": "https://github.com/a/b",
+        "ssh://git:pw@example.com/a": "ssh://git@example.com/a",
+        "git@github.com:a/b.git": "git@github.com:a/b.git",
+        "/home/agent/repo": "",
+        "file:///home/agent/repo": "",
+    }
+    assert {url: build_source.public_url(url) for url in told} == told
+
+
 async def test_the_container_of_a_build_has_no_rights_and_sees_only_its_project(bench):
     sha = commit(bench.work, {"a.txt": "x"})
     for project in (1, 2):
@@ -417,7 +518,7 @@ def test_hostile_code_and_a_hostile_build_write_nothing_outside(tmp_path):
         (tree / ".git" / "hooks" / name).chmod(0o755)
     (tree / ".git" / "config").write_text(f"[core]\n\tfsmonitor = touch {outside}/config\n[filter \"evil\"]\n\tsmudge = touch {outside}/filter\n")
     os.symlink(outside, tree / "dir")  # a build put a link where the code has a folder
-    checkout.checkout(str(tree), str(state), str(work / ".git" / "objects"), first)
+    checkout.checkout(str(tree), str(state), str(work / ".git" / "objects"), {"commit": first})
     assert (tree / "dir").is_dir() and not (tree / "dir").is_symlink() and (tree / "dir" / "file").read_text() == "good"
     assert list(outside.iterdir()) == [] and not (tree / ".git" / "hooks").exists()
 
@@ -426,7 +527,7 @@ def test_hostile_code_and_a_hostile_build_write_nothing_outside(tmp_path):
     (tree / "junk" / "deep" / "x").write_text("")
     (tree / "junk" / "deep").chmod(0)
     (state / "index").write_text("broken")
-    checkout.checkout(str(tree), str(state), str(work / ".git" / "objects"), first)
+    checkout.checkout(str(tree), str(state), str(work / ".git" / "objects"), {"commit": first})
     assert sorted(p.name for p in tree.iterdir()) == [".git", ".gitattributes", "dir"]
     assert git(tree, "status", "--porcelain") == "" and git(tree, "rev-parse", "HEAD") == first
 

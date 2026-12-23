@@ -18,7 +18,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from plainboard_protocol.builds import BuildPackSpec, BuildSpec
+from plainboard_protocol.builds import BuildPackSpec, BuildPlace, BuildSpec
 from websockets.asyncio.server import serve
 
 from plainboard_runner import build_source, trains
@@ -180,6 +180,45 @@ async def test_a_tiny_project_builds_warm_and_without_rights(board):
     await board.send(1, "a", second)
     state, text = await board.run(1, second, "make && ./app; git status --porcelain; curl -sS -m 20 -o /dev/null -w '%{http_code}' https://github.com")
     assert state["exit_code"] == 0 and "hello two\n200" in text
+
+
+async def test_a_build_sees_the_refs_and_submodules_of_the_clone(board, tmp_path):
+    git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "protocol.file.allow=always"]
+    lib = tmp_path / "lib"
+    sh(*git, "init", "-q", "-b", "main", str(lib))
+    (lib / "lib.txt").write_text("from the submodule\n")
+    sh(*git, "-C", str(lib), "add", "-A")
+    sh(*git, "-C", str(lib), "commit", "-q", "-m", "lib")
+    sh(*git, "-C", str(lib), "tag", "-a", "lib-1", "-m", "lib-1")
+    board.commit("refs", {"a.txt": "a\n"})
+    where = str(trains.folder("refs"))
+    sh(*git, "-C", where, "tag", "-a", "v1", "-m", "v1")
+    sh(*git, "-C", where, "update-ref", "refs/remotes/origin/main", "HEAD")
+    sh(*git, "-C", where, "remote", "add", "origin", "https://x:s3cret-token@github.com/plainboard-e2e/not-there.git")
+    sh(*git, "-C", where, "submodule", "--quiet", "add", str(lib), "libs/lib")
+    sha = board.commit("refs", {"b.txt": "b\n"})
+
+    code = await build_source.describe(BuildPlace(commit=sha, train="refs"))
+    for path, one in [("", code), *((s.path, s) for s in code.submodules)]:
+        have = (await board.call("POST", "/builds/heads", json={"project": 6, "repository": 1, "commits": one.wanted(), "submodule": path})).json()["have"]
+        pack = await build_source.pack(BuildPackSpec(commit=one.commit, more=one.wanted(), have=have, train="refs", submodule=path or None))
+        await board.call("PUT", "/builds/00000000/source", params={"project": 6, "repository": 1, "commit": one.commit, "submodule": path}, content=pack)
+
+    async def build(command: str) -> tuple[dict, str]:
+        board.count += 1
+        source = {"repository": 1, "folder": "app", **code.model_dump(exclude={"problem"})}
+        spec = BuildSpec(id=f"{board.count:08x}", project=6, slot="checks", sources=[source], cwd="app", command=command, memory_mb=1024)
+        await board.call("POST", f"/builds/{spec.id}/start", json=spec.model_dump())
+        return await board.reach(spec.id), await board.output(spec.id)
+
+    command = "git describe && git diff --name-only origin/main... && git merge-base HEAD origin/main && git symbolic-ref --short HEAD && cat libs/lib/lib.txt && git -C libs/lib describe && git status --porcelain"
+    state, text = await build(command + " && git submodule --quiet update --init --recursive && git config --get remote.origin.url")
+    assert state["exit_code"] == 0, text
+    assert text == sh("sh", "-c", command, cwd=where) + "\nhttps://github.com/plainboard-e2e/not-there.git\n" and "lib-1" in text
+    state, text = await build("git fetch origin")  # GitHub asks who we are
+    assert (state["end"], state["exit_code"]) == ("access", None), text
+    assert sh("sudo", "grep", "-rl", "s3cret-token", str(ROOT / "projects"), check=False) == ""
+    await board.call("DELETE", "/projects/6")
 
 
 async def test_a_large_pack_is_streamed_and_other_requests_go_on(board):

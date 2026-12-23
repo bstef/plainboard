@@ -158,7 +158,7 @@ class FakeBuilder:
         self._up()
         return BuildHeads()
 
-    async def put_source(self, key, project, repository, commit, pack) -> None:
+    async def put_source(self, key, project, repository, commit, pack, submodule="") -> None:
         self._up()
         self.packs.append((commit, b"".join([c async for c in pack])))
 
@@ -380,6 +380,36 @@ def test_what_a_machine_did_never_fails_a_check(client, project, farm, end):
     assert landed(farm)
     told = [t for t in inbox(client, pid) if "could not be prepared" in t]
     assert len(told) == (end == "environment") and not any("box" in t or "offline" in t for t in inbox(client, pid))
+
+
+def test_refs_and_submodules_go_along_and_what_no_server_can_have_runs_on_the_runner(client, project, farm):
+    pid = project["id"]
+    _, box = farm.add()
+    tag, inner, inner_tag = "7" * 40, "8" * 40, "9" * 40
+    farm.runner.build_code = {
+        "branch": "train/x", "refs": {"refs/tags/v1": tag, "refs/remotes/origin/HEAD": "ref: refs/remotes/origin/main"},
+        "submodules": [{"path": "libs/one", "commit": inner, "refs": {"refs/tags/v2": inner_tag}}],
+    }  # fmt: skip
+    check_waits(client, farm, pid)
+    farm.look()
+    (source,) = box.specs[-1].sources
+    assert (source.branch, source.refs["refs/tags/v1"], source.submodules[0].path) == ("train/x", tag, "libs/one")
+    assert [(p.submodule, p.commit, p.more) for p in farm.runner.packs] == [(None, source.commit, [source.commit, tag]), ("libs/one", inner, [inner, inner_tag])]
+    key = box.specs[-1].id
+    box.ends(key, "access", None)  # git asked for a sign-in: no result of the code, and no server is asked again
+    farm.look(2)
+    (build,) = farm.listed(pid)
+    assert (build["status"], build["server"]) == ("running", None) and "sign-in" in build["reason"]
+    assert farm.runner.check_specs[-1].id == key and len(box.specs) == 1
+
+
+def test_code_no_server_can_have_is_never_sent(client, project, farm):
+    _, box = farm.add()
+    farm.runner.build_code = {"problem": "its files go through the git filter “lfs” (Git LFS)"}
+    check_waits(client, farm, project["id"])
+    farm.look(2)
+    (build,) = farm.listed(project["id"])
+    assert (build["status"], build["server"]) == ("running", None) and not box.packs and not box.specs
 
 
 def inbox(client, pid: int) -> list[str]:

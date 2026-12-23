@@ -68,20 +68,34 @@ if [ -z "$BASH_ENV" ] && [ -f "$HOME/.profile" ]; then . "$HOME/.profile"; fi
 for own in "$HOME/.cargo/config.toml:$CARGO_HOME" "$HOME/.gradle/gradle.properties:$GRADLE_USER_HOME"; do
   if [ -f "${own%%:*}" ] && [ -n "${own#*:}" ]; then mkdir -p "${own#*:}" && cp -f "${own%%:*}" "${own#*:}/"; fi
 done
+# Without a sign-in here: when git asks for one that is noted, by the last helpers git takes for it (the project's own go first).
+if noted=$(mktemp -d 2>/dev/null); then
+  printf '#!/bin/sh\n: >"%s/asked"\nexit 1\n' "$noted" >"$noted/ask"
+  printf '#!/bin/sh\nssh "$@"\ncode=$?\n[ "$code" != 255 ] || : >"%s/asked"\nexit "$code"\n' "$noted" >"$noted/ssh"
+  chmod 755 "$noted" "$noted/ask" "$noted/ssh"
+  export SSH_ASKPASS="${SSH_ASKPASS:-$noted/ask}" GIT_SSH="${GIT_SSH:-$noted/ssh}"
+fi
 shell=sh; command -v bash >/dev/null 2>&1 && shell=bash
+[ -z "$stopped" ] || exit 143
 "$shell" -c "$1"
 code=$?
-[ -n "$stopped" ] || echo "$code" >/plainboard/exit
+said=$code
+[ -z "$noted" ] || { [ "$code" != 0 ] && [ -e "$noted/asked" ] && said="$code access"; rm -rf "$noted"; }
+[ -n "$stopped" ] || echo "$said" >/plainboard/exit
 exit "$code"
 """
 
 CHECKOUT = r"""
 exec </dev/null >>/plainboard/output 2>&1
-python3 -I -c "$1" "$2"
+python3 -I -c "$1" "$2" </plainboard/code
 code=$?
 echo "$code" >/plainboard/exit
 exit "$code"
 """
+
+
+# As on the project's runner, where checks that make commits find an author too.
+GIT = {"GIT_TERMINAL_PROMPT": "0", **{f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER") for what, value in (("NAME", "PlainBoard"), ("EMAIL", "build@plainboard.invalid"))}}
 
 
 class Missing(Exception):
@@ -119,7 +133,9 @@ class Build:
 
     def save(self, state: BuildState | None = None) -> None:
         state = state or self.state
-        spec = self.spec if state.phase != "ended" else self.spec.model_copy(update={"env": {}})  # no secrets longer than needed
+        spec = self.spec
+        if state.phase == "ended":  # no secrets longer than needed, and what only the checkout reads is long
+            spec = spec.model_copy(update={"env": {}, "sources": [s.model_copy(update={"refs": {}, "submodules": []}) for s in spec.sources]})
         text = json.dumps({"spec": spec.model_dump(), "state": state.model_dump(), "want": self.want, "base": self.base})
         try:
             _write(self.folder / "record.json", text)
@@ -313,17 +329,17 @@ class Engine:
     def _pin(self, project: int, repository: int) -> None:
         self.space.pins[_store_key(project, repository)] = time.time() + PIN_SECONDS
 
-    async def heads(self, project: int, repository: int, commits: list[str]) -> BuildHeads:
+    async def heads(self, project: int, repository: int, commits: list[str], submodule: str = "") -> BuildHeads:
         store = self.store(project, repository)
         self._pin(project, repository)  # what it says it has stays until the build is here
-        return BuildHeads(have=list(dict.fromkeys([*await store.has(commits), *await store.newest()])))
+        return BuildHeads(have=list(dict.fromkeys([*await store.has(commits), *await store.newest(submodule)])))
 
-    async def receive(self, project: int, repository: int, commit: str, chunks: AsyncIterator[bytes]) -> None:
+    async def receive(self, project: int, repository: int, commit: str, chunks: AsyncIterator[bytes], submodule: str = "") -> None:
         key = _store_key(project, repository)
         self.space.holds[key] += 1
         try:
             await self.space.ensure(0)
-            await self.store(project, repository).receive(commit, chunks, self.space.room())
+            await self.store(project, repository).receive(commit, chunks, self.space.room(), submodule)
             self.space.used(key)
             self._pin(project, repository)
             await self.space.measure([key])
@@ -334,8 +350,9 @@ class Engine:
         if spec.id in self.builds:
             return self.state(spec.id)
         for source in spec.sources:
-            if not await self.store(spec.project, source.repository).has([source.commit]):
-                raise Missing(f"The commit {source.commit[:12]} of repository {source.repository} is not here: send it (again)")
+            wanted = {x for code in (source, *source.submodules) for x in code.wanted()}
+            if missing := wanted.difference(await self.store(spec.project, source.repository).has(sorted(wanted))):
+                raise Missing(f"The commit {min(missing)[:12]} of repository {source.repository} is not here: send it (again)")
         if spec.id not in self.builds:
             folder = config.ROOT / "builds" / spec.id
             self.log_files(folder)
@@ -604,7 +621,7 @@ class Engine:
                 mounts.append(_mount(self.store(spec.project, source.repository).objects, f"/plainboard/git/{source.repository}", read_only=True))
             config_ = self.container(spec.project, "build", image, ["/bin/sh", "-c", RUN, "build", spec.command], mounts, memory_mb=spec.memory_mb, network=True)
             config_["WorkingDir"] = f"/build/{spec.cwd}"
-            env = {"HOME": config.HOME, **{k: f"/plainboard/cache/{v}" for k, v in CACHES.items()}, **spec.env, "PLAINBOARD_BUILD": spec.id, "TINI_KILL_PROCESS_GROUP": "1"}
+            env = {"HOME": config.HOME, **{k: f"/plainboard/cache/{v}" for k, v in CACHES.items()}, **GIT, **spec.env, "PLAINBOARD_BUILD": spec.id, "TINI_KILL_PROCESS_GROUP": "1"}
             config_["Env"] = [f"{k}={v}" for k, v in env.items()]
             config_["Labels"]["plainboard.build"] = spec.id
             host = config_["HostConfig"]
@@ -627,15 +644,19 @@ class Engine:
     async def _checkout(self, build: Build) -> None:
         spec, space = build.spec, self.space
         folder = build.folder / "checkout"
-        mounts, sources = self.log_files(folder), []
+        mounts, places = self.log_files(folder), []
         for source in spec.sources:
             own = space.path(f"{spec.project}/{source.repository}")
             tree, state = self._folder(own / spec.slot), self._folder(own / ".state" / spec.slot)
             one = {"tree": f"/build/{source.folder}", "state": f"/plainboard/state/{source.repository}", "objects": f"/plainboard/git/{source.repository}"}
             mounts += [_mount(tree, one["tree"]), _mount(state, one["state"]), _mount(self.store(spec.project, source.repository).objects, one["objects"], read_only=True)]
-            sources.append({**one, "commit": source.commit})
+            places.append(one)
+        code = folder / "code"  # a file: with thousands of tags it is too long for an argument
+        code.write_text(json.dumps([source.model_dump(exclude={"repository", "folder"}) for source in spec.sources]))
+        code.chmod(0o644)
+        mounts.append(_mount(code, "/plainboard/code", read_only=True))
         script = Path(checkout.__file__).read_text()
-        command = ["/bin/sh", "-c", CHECKOUT, "checkout", script, json.dumps(sources)]
+        command = ["/bin/sh", "-c", CHECKOUT, "checkout", script, json.dumps(places)]
         container, ended = await self.run_to_end(spec.project, self.container(spec.project, "checkout", self.own_image, command, mounts, memory_mb=max(spec.memory_mb, 1024)), folder, CHECKOUT_SECONDS, build.slots)
         await self.docker.remove(container)
         if ended is None or ended.code or ended.killed:
@@ -702,6 +723,8 @@ class Engine:
             await self._finish(build, "lost", "Its container was ended from outside (Docker or the server restarted)", at=finished)
         elif ended.code and (build.starved or self.space.free() < STARVED):
             await self._finish(build, "disk", "The server's disk was full", at=finished)
+        elif ended.code and "access" in _text(build.folder / "exit"):
+            await self._finish(build, "access", "Git asked for a sign-in, which a build server does not have", at=finished)
         else:
             await self._finish(build, "exited", "", code=ended.code, at=finished)
 

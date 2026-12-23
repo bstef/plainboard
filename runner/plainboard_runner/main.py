@@ -16,7 +16,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import Response, StreamingResponse
 from plainboard_protocol import ACCOUNT_KEY_PATTERN, DEFAULT_ACCOUNT, BranchRef, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CommitRef, CompletionResult, CompletionSpec, Credentials, DeleteSpec, ErrorEvent, FolderMoves, NoticesReadEvent, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, JobPort, JobTiming, JobSpec, JobState, LeftoverResult, LeftoverSpec, LimitsEvent, MachineUsage, ProjectFiles, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, files_digest, PullRequestCheck, PullRequestRef, PullRequestState, RepoSpec, RerunRef, RunSpec, SkillFetch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamRef, UpstreamState
-from plainboard_protocol.builds import BuildPackSpec, MirrorJobEnd, MirrorJobLength, MirrorJobSpec
+from plainboard_protocol.builds import BuildDescription, BuildPackSpec, BuildPlace, MirrorJobEnd, MirrorJobLength, MirrorJobSpec
 from pydantic import BaseModel, Field
 
 from . import build_source
@@ -506,6 +506,17 @@ async def end_mirror(job_id: str, body: MirrorJobEnd) -> JobState:
         return await jobs.end_mirror(job_id, body.exit_code, body.hide)
     except (KeyError, ValueError) as exc:
         raise _no_mirror(exc) from exc
+
+
+@app.post("/builds/describe", response_model=BuildDescription)
+async def describe_build_source(body: BuildPlace) -> BuildDescription:
+    """The branches, tags and submodules a build of this commit has to find on a build server (build_source.py)."""
+    try:
+        return await build_source.describe(body)
+    except build_source.NoCommit as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (WorkspaceError, OSError) as exc:
+        raise HTTPException(422, str(exc)[:500]) from exc
 
 
 @app.post("/builds/pack")

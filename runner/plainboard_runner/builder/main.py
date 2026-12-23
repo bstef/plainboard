@@ -67,14 +67,16 @@ async def status(engine: Engine = Own) -> BuilderStatus:
 
 @router.post("/builds/heads", response_model=BuildHeads)
 async def heads(body: BuildHeadsSpec, engine: Engine = Own) -> BuildHeads:
-    return await engine.heads(body.project, body.repository, body.commits)
+    return await engine.heads(body.project, body.repository, body.commits, body.submodule)
 
 
 @router.put("/builds/{build_id}/source", status_code=204)
-async def source(request: Request, build_id: str, project: int = Query(ge=0), repository: int = Query(ge=0), commit: str = Query(pattern=SHA), engine: Engine = Own) -> None:
+async def source(
+    request: Request, build_id: str, project: int = Query(ge=0), repository: int = Query(ge=0), commit: str = Query(pattern=SHA), submodule: str = Query("", max_length=1000), engine: Engine = Own
+) -> None:
     """The code as a git pack, taken in as it comes. 422: not whole; 507: no room for it."""
     try:
-        await engine.receive(project, repository, commit, request.stream())
+        await engine.receive(project, repository, commit, request.stream(), submodule)
     except BadPack as exc:
         raise HTTPException(422, str(exc)[:1000]) from exc
     except (NoRoom, PackTooLarge) as exc:

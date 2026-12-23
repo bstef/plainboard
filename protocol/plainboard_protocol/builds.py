@@ -9,11 +9,14 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 BUILD_ID = r"^[0-9a-f]{8,32}$"
 SHA = r"^[0-9a-f]{40,64}$"
 NAME = r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$"  # one folder name, never a path
+REF = r"^refs/(heads|tags|remotes)/[^\x00-\x20\x7f~^:?*\[\\]{1,400}$"
+MAX_REFS = 20_000  # of a repository together with its submodules
+MAX_OBJECTS = MAX_REFS + 2000  # named in one request: what the refs point at, the commits, the newest builds
 
 MIRROR_FEATURE = "builds"  # in a runner's hello (FEATURES): it can pack code and mirror a build as a job
 BUILDER_ROLE = "builder"  # in the hello of a build server ("role"); a runner says none
@@ -25,38 +28,83 @@ BuildEnd = Literal[
     "disk",  # stopped because the server's disk limit was reached
     "memory",  # killed for want of memory
     "environment",  # the image or the project's setup script failed on this server
+    "access",  # it failed after git asked for a sign-in, which a build server never has
 ]
 
 
-class BuildSource(BaseModel):
-    """The code state of one repository. ``folder`` is its name in the build's working folder."""
+def _inside(path: str) -> str:
+    if any(part in ("", ".", "..") or part.lower() == ".git" for part in path.split("/")) or any(ord(c) < 32 for c in path):
+        raise ValueError("Not a path inside the repository")
+    return path
+
+
+Sha = Annotated[str, Field(pattern=SHA)]
+SubmodulePath = Annotated[str, Field(max_length=1000), AfterValidator(_inside)]
+
+
+class BuildCode(BaseModel):
+    """What the clone on the project's runner looks like at a commit, beside its files: the build finds the same."""
+
+    commit: Sha
+    branch: str = Field(default="", max_length=400)  # HEAD is on it; empty: detached
+    refs: dict[Annotated[str, Field(pattern=REF)], Annotated[str, Field(pattern=rf"{SHA}|^ref: {REF[1:]}")]] = Field(default_factory=dict, max_length=MAX_REFS)
+    origin: str = Field(default="", max_length=2000)  # address of the remote, without any sign-in
+
+    def wanted(self) -> list[str]:
+        """The objects the build's git has to find."""
+        return list(dict.fromkeys([self.commit, *(x for x in self.refs.values() if not x.startswith("ref: "))]))
+
+
+class BuildSubmodule(BuildCode):
+    path: SubmodulePath  # from the top of the repository, also of a nested one; the outer one comes first
+
+
+class BuildSource(BuildCode):
+    """The code state of one repository. ``folder`` is its name in the build's working folder. A submodule is
+    checked out at the commit named here, whatever the repository records; one not named is an empty folder."""
 
     repository: int
     folder: str = Field(pattern=NAME)
-    commit: str = Field(pattern=SHA)
+    submodules: list[BuildSubmodule] = Field(default_factory=list, max_length=1000)
 
 
 class BuildHeadsSpec(BaseModel):
-    """To the builder: which of these commits does it have already?"""
+    """To the builder: which of these commits (or tags) does it have already?"""
 
     project: int
     repository: int
-    commits: list[Annotated[str, Field(pattern=SHA)]] = Field(default_factory=list, max_length=500)
+    commits: list[Sha] = Field(default_factory=list, max_length=MAX_OBJECTS)
+    submodule: str = ""  # the newest of this submodule (its path) instead of the repository's
 
 
 class BuildHeads(BaseModel):
     have: list[str] = Field(default_factory=list)  # the asked ones it has, and the newest it built
 
 
-class BuildPackSpec(BaseModel):
-    """To the project's runner: the commit as a git pack without what the builder has. Exactly one place:
-    ``workspace`` with ``folder`` (an agent's clone) or ``train`` (the runner's own clone)."""
+class BuildPlace(BaseModel):
+    """A clone on the project's runner. Exactly one: ``workspace`` with ``folder`` (an agent's clone) or ``train``
+    (the runner's own clone)."""
 
-    commit: str = Field(pattern=SHA)
-    have: list[Annotated[str, Field(pattern=SHA)]] = Field(default_factory=list, max_length=500)
+    commit: Sha
     workspace: str | None = None
     folder: str | None = Field(default=None, pattern=NAME)
     train: str | None = Field(default=None, max_length=100)
+
+
+class BuildDescription(BuildCode):
+    """The project's runner's answer to a ``BuildPlace``: what goes into the ``BuildSource``."""
+
+    submodules: list[BuildSubmodule] = Field(default_factory=list)
+    problem: str = ""  # something of it can't be had on a build server: the build has to run here
+
+
+class BuildPackSpec(BuildPlace):
+    """To the project's runner: the commit (and ``more``: what refs point at) as a git pack without what the
+    builder has."""
+
+    have: list[Sha] = Field(default_factory=list, max_length=MAX_OBJECTS)
+    more: list[Sha] = Field(default_factory=list, max_length=MAX_OBJECTS)
+    submodule: SubmodulePath | None = None  # the commit is of the submodule checked out there
 
 
 class BuildEnvironment(BaseModel):
