@@ -140,6 +140,7 @@ class FakeBuilder:
         self.gone_projects: list[int] = []
         self.dropped: list[str] = []
         self.down = False
+        self.archive = b"the archive of the result files"
         self.machine = BuilderStatus(ready=True, arch="x86_64", cpus=8, memory_mb=32000, disk_total_gb=500, disk_free_gb=300)
 
     def _up(self) -> None:
@@ -176,6 +177,10 @@ class FakeBuilder:
     async def output(self, key, offset, limit=1 << 20) -> bytes:
         self._up()
         return self.out[key][offset : offset + limit]
+
+    async def results(self, key, offset, limit) -> bytes:
+        self._up()
+        return self.archive[offset : offset + min(limit, 5)]
 
     async def forget(self, key) -> None:
         self._up()
@@ -230,7 +235,7 @@ class Farm:
 
         self.boxes[server_id].down = False
         self.tunnels[server_id] = Tunnel(nothing, server_id)
-        self.client.portal.call(self.builds.connected, server_id, self.tunnels[server_id], {"version": "", "role": "builder"})
+        self.client.portal.call(self.builds.connected, server_id, self.tunnels[server_id], {"version": "", "role": "builder", "features": ["flow", "agent_builds"]})
 
     def leave(self, server_id: int, seconds: float = 0) -> None:
         self.boxes[server_id].down = True

@@ -2097,7 +2097,7 @@ class RunManager:
                 ),
                 mcp_servers=await mcp_service.specs_for_agent(s, agent),
                 skills=await skill_service.specs_for_agent(s, agent),
-                env={"PLAINBOARD_AGENT": str(agent.id)},  # what the turn leaves running is found by it (_leftovers)
+                env={"PLAINBOARD_AGENT": str(agent.id), **self.builds.agents.environment(project, agent, f"run:{run.id}")},  # what the turn leaves running is found by it (_leftovers)
             )
             return spec, ctx
 
@@ -2607,7 +2607,7 @@ class RunManager:
 
     async def launch(self, s: AsyncSession, project: Project, agent: Agent, command: str, key: str) -> None:
         """A build of an agent's that no build server takes runs in its workspace (orchestration/builds.py); its job exists."""
-        async with self._launched(s, project, agent, command, key):
+        async with self._launched(s, project, agent, command, key, {"PLAINBOARD_BUILD": key}):  # it has its place: what it starts with pb-build waits for no other
             pass
 
     @asynccontextmanager
@@ -2621,7 +2621,7 @@ class RunManager:
             command=command,
             workspace=workspace_path(project, agent) + (f"/{folder}" if folder else ""),
             credentials=await permissions.credentials(s, project, values),
-            env={**(env or {}), "PLAINBOARD_AGENT": str(agent.id)},
+            env={**(env or {}), "PLAINBOARD_AGENT": str(agent.id), **self.builds.agents.environment(project, agent, f"job:{key}")},
         )
         if not self.runners.ready(project.id):  # at once, not after the connect timeout
             raise ServiceError("Could not start the job: the runner this project runs on is not connected")

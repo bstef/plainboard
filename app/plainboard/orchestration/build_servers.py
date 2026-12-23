@@ -17,7 +17,7 @@ from datetime import timedelta
 from typing import Any
 
 import httpx
-from plainboard_protocol.builds import MIRROR_FEATURE, BuilderLimits, BuilderStatus, BuildHeads, BuildHeadsSpec, BuildsKnown, BuildSpec, BuildState
+from plainboard_protocol.builds import AGENT_FEATURE, MIRROR_FEATURE, BuilderLimits, BuilderStatus, BuildHeads, BuildHeadsSpec, BuildsKnown, BuildSpec, BuildState
 from plainboard_protocol.tunnel import CLOSE_REFUSED, CLOSE_REPLACED
 
 from ..models import BuildServer, utcnow
@@ -81,6 +81,9 @@ class BuilderClient:
     async def output(self, key: str, offset: int, limit: int = OUTPUT_CHUNK) -> bytes:
         return (await self._ask("GET", f"/builds/{key}/output", params={"offset": offset, "limit": limit})).content
 
+    async def results(self, key: str, offset: int, limit: int) -> bytes:
+        return (await self._ask("GET", f"/builds/{key}/results", params={"offset": offset, "limit": limit})).content
+
     async def stop(self, key: str) -> None:
         await self._ask("POST", f"/builds/{key}/stop")
 
@@ -133,6 +136,10 @@ class BuildServers:
         built-in one has the app's version."""
         runner_id = self._runners.runner_id(project_id)
         return self._runners.ready(project_id) and (runner_id is None or MIRROR_FEATURE in ((self._runners.hello.get(runner_id) or {}).get("features") or []))
+
+    def takes_agents(self, server_id: int) -> bool:
+        """Its builder is new enough for agents' own builds; else it will be soon (it updates itself)."""
+        return AGENT_FEATURE in ((self.hello.get(server_id) or {}).get("features") or [])
 
     def state(self, server: BuildServer) -> tuple[str, str]:
         """The state, and what there is to say about it."""
