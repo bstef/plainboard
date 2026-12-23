@@ -231,8 +231,8 @@ def _signal_group(job: Job, sig: signal.Signals) -> None:
 
 
 def _group_runs(group: int) -> bool:
-    """Whether a process of the group still runs. One that ended but was never reaped (nobody does that for
-    orphans in a container whose first process is the runner) does not count."""
+    """Whether a process of the group still runs. One that ended but is not reaped yet (the container's
+    first process does that for orphans, a moment later) does not count."""
     try:
         os.killpg(group, 0)
     except ProcessLookupError:
