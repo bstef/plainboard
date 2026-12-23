@@ -2033,6 +2033,10 @@
       "people": "For the projects of: {{names}}",
       "projects": "For: {{names}}"
     },
+    "alsoFor": {
+      "people": "Also for the projects of: {{names}}",
+      "projects": "Also for: {{names}}"
+    },
     "state": {
       "connected": "Ready",
       "awaySince": "Away, last seen {{when}}",

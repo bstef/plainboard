@@ -208,7 +208,7 @@ function ServerRow({ server: s, showOwner, onEdit, onEnable, onNewKey, onRemove 
       ? t(s.owner_id === null ? "buildServers.forAll" : "buildServers.forAllChosen")
       : s.share === "private"
         ? t(s.mine ? "buildServers.forMine" : "buildServers.forOwner", { name: s.owner_name })
-        : t(`buildServers.for.${s.share}`, { names: names.join(", ") || "–" });
+        : t(`buildServers.${s.owner_id === null ? "for" : "alsoFor"}.${s.share}`, { names: names.join(", ") || "–" });
   const { limits } = s;
   const figures = [
     s.cpus > 0 && (limits.cpus ? t("buildServers.cpusOf", { used: limits.cpus, count: s.cpus }) : t("buildServers.cpus", { count: s.cpus })),
