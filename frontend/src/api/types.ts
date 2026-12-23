@@ -1162,7 +1162,7 @@ export interface ProjectBuildSettings {
 
 export interface Build {
   id: number;
-  kind: "repair" | "check" | "promotion" | "quick_check";
+  kind: "repair" | "check" | "promotion" | "quick_check" | "agent";
   status: "queued" | "preparing" | "running" | "done";
   /** Only `exited` says something about the code. */
   end: "exited" | "stopped" | "lost" | "disk" | "memory" | "environment" | null;

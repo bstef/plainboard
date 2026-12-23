@@ -338,6 +338,12 @@ REPO_ACCESS_NOTES = {
 }
 
 
+BUILDS = """\
+Run heavy builds, tests and linters as `pb-build -- <command>`, long ones within start_job. It builds your clone as it
+is, uncommitted work included; `pb-build --help` tells how files, variables and other clones go along. Dev servers,
+previews, publishing and deploying run without it."""
+
+
 def repos_block(repos: list[Repository], workspace: str) -> str:
     lines = []
     for repo in repos:
@@ -374,6 +380,7 @@ SECTION_TITLES = {
     "customer_languages": "Customer languages",
     "backlog": "Backlog",
     "checks": "Check runs",
+    "builds": "Builds",
     "environment": "Environment",
     "repositories": "Your repositories",
     "project_repositories": "Project repositories",
@@ -403,6 +410,7 @@ def system_prompt_sections(
     own_notes: list[AgentNote] | None = None,
     people: list[tuple[str, str]] | None = None,
     linked: list[str] | None = None,
+    builds: bool = False,
 ) -> dict[str, str]:
     """The system prompt as named sections (ordered), so changes can be detected per section."""
     my_repos = my_repos or []
@@ -420,6 +428,8 @@ def system_prompt_sections(
         sections["backlog"] = BACKLOG_NEXT if project.continue_with_backlog else BACKLOG_LATER
     elif my_repos and project.fast_checks:
         sections["checks"] = FAST_CHECKS
+    if builds and my_repos:
+        sections["builds"] = BUILDS
     if project.workspace_path:
         where = (
             f"Your workspace: {workspace} — a folder SHARED with the other agents (and visible to the user). "
@@ -871,7 +881,7 @@ def build_environment_fails(own_image: bool, falls_back: bool, output: str) -> s
     """Once per image and setup script (#299): where builds run is PlainBoard's matter, what they run in is the project's."""
     until = "until then they run as they did before" if falls_back else "until then they wait"
     return (
-        f"The environment for this project's check runs could not be prepared: its {'image or ' if own_image else ''}setup script failed. That is no failed check, "
+        f"The environment for this project's builds and check runs could not be prepared: its {'image or ' if own_image else ''}setup script failed. That is no failed check, "
         f"and {until}. Fix the setup script (update_project){' or have the user change the image' if own_image else ''}; it is tried again once it changed. "
         f"End of its output:\n{output.strip()[-1500:] or '(none)'}"
     )

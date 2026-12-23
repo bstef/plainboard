@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import shlex
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -42,7 +44,7 @@ RANK_STEP = 600.0  # a build that waited this much longer goes before one of the
 HOLD_AFTER = 600.0  # a build too big for what is free: after this no other takes the room it waits for
 PLACED = 60.0  # counted for each build just started, so projects take turns
 
-# Kinds, the most urgent first. Agents' own builds come later (stage 2).
+# Kinds, the most urgent first. ``AGENT``: what an agent starts itself (orchestration/agent_builds.py).
 REPAIR, CHECK, PROMOTION, QUICK, AGENT = "repair", "check", "promotion", "quick_check", "agent"
 RANK = {REPAIR: 0, CHECK: 1, PROMOTION: 1, QUICK: 1, AGENT: 2}
 
@@ -323,10 +325,42 @@ def no_result(build: Build | None) -> bool:
     return build is not None and build.status == BuildStatus.DONE and build.end != "exited"
 
 
+WORD = re.compile(r"[A-Za-z][\w:-]*")
+STARTERS = ("env", "time", "nice", "exec", "command", "sudo", "npx", "bunx", "pnpx", "uvx", "corepack")
+
+
+def family(command: str) -> str:
+    """A command without what changes from call to call: program and subcommand (``cargo test``, ``npm run build``,
+    ``python -m pytest``). Of a line with several, all of them."""
+    found = []
+    for part in re.split(r"&&|\|\||[;|\n]", command):
+        try:
+            words = shlex.split(part)
+        except ValueError:
+            words = part.split()
+        while words and (re.match(r"\w+=", words[0]) or words[0] in STARTERS or words[0].startswith("-")):
+            words = words[1:]
+        if not words or words[0] in ("cd", "export", "set", "echo", "source", "."):
+            continue
+        name = words[0].rpartition("/")[2]
+        rest = words[1:]
+        if len(rest) > 1 and rest[0] == "-m":
+            name = f"{name} -m {rest[1]}"
+        elif plain := [w for w in rest if not w.startswith("-") and WORD.fullmatch(w)]:
+            name += f" {' '.join(plain[: 2 if plain[0] in ('run', 'exec', 'x') else 1])}"
+        if name not in found:
+            found.append(name)
+    return "; ".join(found)[:200]
+
+
 async def needs(session: AsyncSession, repository_id: int, command: str) -> tuple[int, float, int]:
-    """Memory (MB), CPUs and disk (MB) this command will need here: from its last runs, else a default."""
-    q = select(Build).where(Build.repository_id == repository_id, Build.command == command, Build.end == "exited", Build.on_runner.is_(False)).order_by(Build.id.desc()).limit(LAST_RUNS)
-    runs = list(await session.scalars(q))
+    """Memory (MB), CPUs and disk (MB) this command will need here: from its last runs, else from those of similar
+    commands (``family``), else a default."""
+    runs: list[Build] = []
+    for same in (Build.command == command, Build.family == family(command)):
+        q = select(Build).where(Build.repository_id == repository_id, same, Build.end == "exited", Build.on_runner.is_(False)).order_by(Build.id.desc()).limit(LAST_RUNS)
+        if runs := list(await session.scalars(q)):
+            break
     peak = max((b.peak_memory_mb for b in runs), default=0)
     memory = max(int(peak * MEMORY_MARGIN), MIN_MEMORY_MB) if peak else DEFAULT_MEMORY_MB
     used = [b.cpu_seconds / took for b in runs if b.cpu_seconds and (took := seconds(b))]
@@ -395,6 +429,7 @@ SOON = "Waits for a build server that is just connecting."
 FULL = "Waits for free memory on a build server."
 BUSY = "Waits for free CPU on a build server: other builds of this project are running."
 SAME_PLACE = "Waits for another build that uses the same folder."
+RUNNER_TURN = "Waits for a free place on the project's runner."
 RUNNER_FULL = "Waits for a free place on the project's runner, because no build server is ready."
 
 
@@ -452,7 +487,7 @@ def choose(waiting: list[Waiting], servers: list[Server], running: list[Running]
                 start[w.id] = None
                 spent[project] = spent.get(project, 0.0) + PLACED
             else:
-                reasons[w.id] = RUNNER_FULL
+                reasons[w.id] = RUNNER_TURN if w.must else RUNNER_FULL
             continue
         open_places = [i for i in usable if (i, *w.place) not in places]
         fits = [i for i in open_places if i not in held and need(w, i) <= memory[i]]

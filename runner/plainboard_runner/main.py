@@ -19,6 +19,7 @@ from plainboard_protocol import ACCOUNT_KEY_PATTERN, DEFAULT_ACCOUNT, BranchRef,
 from plainboard_protocol.builds import BuildDescription, BuildPackSpec, BuildPlace, MirrorJobEnd, MirrorJobLength, MirrorJobSpec
 from pydantic import BaseModel, Field
 
+from . import build_command
 from . import build_source
 from . import cleanup
 from . import claude_cli, codex_cli, gemini_cli
@@ -54,6 +55,10 @@ _background: set[asyncio.Task[None]] = set()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     signins.remove(signins.ROOT)  # private sign-in folders a former process left (killed mid-run): nothing uses them now
+    try:
+        build_command.install()
+    except OSError:
+        log.warning("Could not put %s on the agents' PATH", build_command.NAME, exc_info=True)
     _background.add(asyncio.create_task(usage.keep_measured()))
     _background.add(asyncio.create_task(usage.keep_sampling()))
     _background.add(asyncio.create_task(codex_cli.keep_current()))  # a newer Codex CLI, for new models
@@ -248,6 +253,10 @@ async def sign_ins_ack(body: list[SignInAck]) -> None:
     SIGN_INS.ack(body)
 
 
+def _builds_env(env: dict[str, str]) -> dict[str, str]:
+    return build_command.environment(env, connect.APP_URL if connect.enabled() else "")
+
+
 async def _execute(spec: RunSpec, queue: asyncio.Queue[str | None]) -> None:
     bridge: ToolBridge | None = None
     spec = spec.model_copy(update={"env": {**spec.env, "PLAINBOARD_RUN": spec.run_id}})  # what it leaves running is found by it (leftovers.py)
@@ -255,6 +264,7 @@ async def _execute(spec: RunSpec, queue: asyncio.Queue[str | None]) -> None:
         provider = get_provider(spec.provider)
         workspace, problems = await prepare_workspace(spec.workspace, spec.credentials)
         bridge = ToolBridge(spec.bridge, workspace)
+        spec = spec.model_copy(update={"env": _builds_env(spec.env)})
         await _snapshot(spec, workspace)
         if (folder := provider.skills_folder(spec, workspace)) is not None:
             problems += await skills.sync(folder, spec.skills, bridge.skill_archive)
@@ -431,7 +441,7 @@ async def cancel_run(run_id: str) -> dict[str, bool]:
 @app.post("/jobs", response_model=JobState)
 async def start_job(spec: JobSpec) -> JobState:
     try:
-        return await jobs.start(spec)
+        return await jobs.start(spec.model_copy(update={"env": _builds_env(spec.env)}))
     except (ValueError, WorkspaceError, OSError) as exc:
         raise HTTPException(400, str(exc)[:500]) from exc
 

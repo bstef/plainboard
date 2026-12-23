@@ -2057,7 +2057,7 @@
   },
   "projectBuilds": {
     "title": "Builds",
-    "description": "Run this project's check runs on a build server, so that they don't slow down the agents.",
+    "description": "Run this project's check runs and its agents' builds on a build server, so that they don't slow down the agents.",
     "enable": "Use build servers",
     "enableHint": "Off: everything runs on the project's runner, as before.",
     "servers": "Servers this project may use",
@@ -2103,7 +2103,8 @@
       "check": "check run",
       "repair": "repair of the base branch",
       "promotion": "release",
-      "quick_check": "quick check"
+      "quick_check": "quick check",
+      "agent": "agent's build"
     },
     "again": "Started again.",
     "cancelConfirm": "Cancel this build?"

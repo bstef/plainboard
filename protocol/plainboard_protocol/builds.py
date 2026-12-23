@@ -18,7 +18,20 @@ REF = r"^refs/(heads|tags|remotes)/[^\x00-\x20\x7f~^:?*\[\\]{1,400}$"
 MAX_REFS = 20_000  # of a repository together with its submodules
 MAX_OBJECTS = MAX_REFS + 2000  # named in one request: what the refs point at, the commits, the newest builds
 
+
+
+def _within(path: str) -> str:
+    if path.startswith("/") or "\0" in path or ".." in path.split("/"):
+        raise ValueError("Not a path within the repository")
+    return path
+
+
+Within = Annotated[str, Field(max_length=1000), AfterValidator(_within)]
+
 MIRROR_FEATURE = "builds"  # in a runner's hello (FEATURES): it can pack code and mirror a build as a job
+COMMAND = "pb-build"  # what agents start their builds with, in the runner and inside a build
+COMMAND_FEATURE = "build_command"  # in a runner's hello: it has that command
+AGENT_FEATURE = "agent_builds"  # in a builder's hello: it knows BuildSpec.subdir and results
 BUILDER_ROLE = "builder"  # in the hello of a build server ("role"); a runner says none
 
 BuildEnd = Literal[
@@ -122,7 +135,11 @@ class BuildSpec(BaseModel):
     slot: str = Field(pattern=NAME)  # whose folder: "checks", "agent-12"
     sources: list[BuildSource] = Field(min_length=1, max_length=20)
     cwd: str = Field(pattern=NAME)  # the folder of one of the sources
+    subdir: Within = ""  # the command starts in this folder of ``cwd``
     command: str
+    # Files and folders wanted back once the command ended, as patterns from the top of ``cwd``.
+    results: list[Within] = Field(default_factory=list, max_length=100)
+    results_max_mb: int = Field(default=4096, ge=1)
     environment: BuildEnvironment = Field(default_factory=BuildEnvironment)
     env: dict[str, str] = Field(default_factory=dict)  # only secrets the project released for builds
     memory_mb: int = Field(ge=256)
@@ -143,6 +160,9 @@ class BuildState(BaseModel):
     peak_memory_mb: int = 0
     cpu_seconds: float = 0
     disk_mb: int = 0  # how much its folder grew
+    results_bytes: int = 0  # the archive of its result files (GET /builds/{id}/results)
+    results_missing: list[str] = Field(default_factory=list)  # patterns nothing was found for
+    results_error: str = ""  # why there is no archive, e.g. larger than allowed
 
 
 class BuildsKnown(BaseModel):
@@ -185,3 +205,45 @@ class MirrorJobLength(BaseModel):
 class MirrorJobEnd(BaseModel):
     exit_code: int
     hide: list[str] = Field(default_factory=list)  # secret values that must not show in the preview
+
+
+class AgentBuildSource(BaseModel):
+    """One of the agent's clones and the commit that holds its exact state, uncommitted work included."""
+
+    folder: str = Field(pattern=NAME)
+    commit: str = Field(pattern=SHA)
+
+
+class AgentBuildIn(BaseModel):
+    """From the command in an agent's shell (runner build_command.py) to the app. ``id`` is the command's own: sent
+    twice it is one build."""
+
+    id: str = Field(pattern=BUILD_ID)
+    sources: list[AgentBuildSource] = Field(min_length=1, max_length=20)  # the first is where the command runs
+    subdir: Within = ""
+    command: str = Field(min_length=1, max_length=100_000)
+    results: list[Within] = Field(default_factory=list, max_length=100)
+    env: dict[str, str] = Field(default_factory=dict, max_length=100)
+    here: str = Field(default="", max_length=300)  # why only the runner can build it, e.g. no commit can be made of it
+
+
+class AgentBuildOut(BaseModel):
+    """What the command does now. ``wait``: go on asking; ``local``: run it right there and say how it ended;
+    ``results``: fetch the result files, then say so; ``done``."""
+
+    do: Literal["wait", "local", "results", "done"]
+    running: bool = False
+    log_path: str = ""  # its output, on the runner
+    log: int = 0  # counts up each time the output begins anew: what came before does not count
+    end: BuildEnd | None = None
+    exit_code: int | None = None
+    results_missing: list[str] = Field(default_factory=list)
+    results_error: str = ""
+    reason: str = ""
+
+
+class AgentBuildEnd(BaseModel):
+    """From the command. ``exit_code``: how it ended on the runner (``local``); None: the result files are here."""
+
+    exit_code: int | None = None
+    log: int = 0  # the attempt whose result files were fetched

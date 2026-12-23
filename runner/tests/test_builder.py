@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import re
 import signal
 import subprocess
+import tarfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -346,7 +348,7 @@ async def test_the_container_of_a_build_has_no_rights_and_sees_only_its_project(
         project = spec["Labels"]["plainboard.project"]
         own = (str(config.ROOT / "projects" / project) + "/", str(config.ROOT / "builds" / spec["Labels"]["plainboard.build"]) + "/")
         assert all(m["Source"].startswith(own) for m in host["Mounts"])
-        assert [m["Target"] for m in host["Mounts"] if m["ReadOnly"]] == ["/plainboard/git/7"]
+        assert [m["Target"] for m in host["Mounts"] if m["ReadOnly"]] == ["/plainboard/git/7", "/usr/local/bin/pb-build"]
     assert [s["HostConfig"]["CpuShares"] for s in specs if s["Labels"]["plainboard.project"] == "1"] == [2048]
     assert all(s["HostConfig"]["NetworkMode"] == "none" for s in bench.docker.specs if s["Labels"]["plainboard.kind"] == "checkout")
 
@@ -545,3 +547,36 @@ def test_output_without_end_keeps_its_head_and_tail_and_gives_the_disk_back(tmp_
     text = b"".join(output.read(path, True, at, 100_000) for at in range(0, whole, 100_000))
     assert len(text) == whole and text.startswith(data[: 1024 * 1024]) and text.endswith(data[-64 * 1024 :]) and b"left out by PlainBoard" in text
     assert output.read(path, False, 1024 * 1024 - 5, 100) == data[1024 * 1024 - 5 : 1024 * 1024]
+
+
+async def test_result_files_come_in_one_archive_and_no_link_leads_out_of_the_build(bench):
+    sha = commit(bench.work, {"src/a.txt": "a", ".gitignore": "target/\n"})
+    outside = bench.docker.root / "outside"
+    outside.mkdir()
+    (outside / "secret").write_text("not yours")
+    await bench.send(sha)
+    make = f"pwd; mkdir -p ../target/deep; echo built > ../target/app; chmod +x ../target/app; echo d > ../target/deep/d; ln -s app ../target/link; ln -s {outside} ../target/out; echo x > ../.git/hook"
+    build = await bench.start(sha, make, subdir="src", results=["target", "target/out/secret", ".git/hook", "nothing/*"])
+    state = await bench.until(build)
+    assert (state.end, state.exit_code, state.results_error) == ("exited", 0, "") and bench.output(build).strip().endswith("/src")
+    assert state.results_missing == ["target/out/secret", ".git/hook", "nothing/*"]
+    data = bench.engine.read_results(build, 0, 1 << 20)
+    assert len(data) == state.results_bytes
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        found = {m.name: (m.mode & 0o100, m.linkname) for m in tar}
+        assert tar.extractfile("target/app").read() == b"built\n"
+    assert found == {"target/app": (0o100, ""), "target/deep/d": (0, ""), "target/link": (0o100, "app"), "target/out": (0o100, str(outside))}  # the link itself: the other side refuses it
+
+    large = await bench.start(sha, "head -c 3000000 /dev/zero > big; exit 4", results=["big"], results_max_mb=2)
+    state = await bench.until(large)
+    assert state.exit_code == 4 and "larger than 2 MB" in state.results_error and state.results_bytes == 0
+
+
+async def test_a_script_of_the_project_may_use_the_command_within_a_build(bench):
+    sha = commit(bench.work, {"a.txt": "x"})
+    await bench.send(sha)
+    build = await bench.start(sha, "sh /usr/local/bin/pb-build -r x -- echo 'two  words'", slot="agent-3")
+    await bench.until(build)
+    assert bench.output(build) == "two  words\n"
+    env = next(s for s in bench.docker.specs if s["Labels"]["plainboard.kind"] == "build")["Env"]
+    assert "GRADLE_USER_HOME=/plainboard/cache/gradle/agent-3" in env and "SCCACHE_DIR=/plainboard/cache/sccache" in env

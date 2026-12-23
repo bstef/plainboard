@@ -21,7 +21,7 @@ import pytest
 from plainboard_protocol.builds import BuildPackSpec, BuildPlace, BuildSpec
 from websockets.asyncio.server import serve
 
-from plainboard_runner import build_source, trains
+from plainboard_runner import build_command, build_source, trains
 
 REPO = Path(__file__).resolve().parents[2]
 ROOT = Path("/var/lib/plainboard-builder")
@@ -168,7 +168,7 @@ async def board(tmp_path_factory):
 
 
 async def test_a_tiny_project_builds_warm_and_without_rights(board):
-    assert (board.hello["role"], board.hello["features"]) == ("builder", ["flow"])
+    assert (board.hello["role"], board.hello["features"]) == ("builder", ["flow", "agent_builds"])
     first = board.commit("a", {"main.c": 'int puts(const char*);int main(){puts("hello one");return 0;}\n', "Makefile": "app: main.c\n\tcc -o app main.c\n", ".gitignore": "app\n"})
     await board.send(1, "a", first)
     state, text = await board.run(1, first, "make && ./app && id -u && git log --oneline | wc -l; ls /var/run/docker.sock; sudo -n true; exit 3")
@@ -180,6 +180,27 @@ async def test_a_tiny_project_builds_warm_and_without_rights(board):
     await board.send(1, "a", second)
     state, text = await board.run(1, second, "make && ./app; git status --porcelain; curl -sS -m 20 -o /dev/null -w '%{http_code}' https://github.com")
     assert state["exit_code"] == 0 and "hello two\n200" in text
+
+
+async def test_an_agents_build_takes_uncommitted_work_along_and_brings_a_file_back(board, tmp_path):
+    board.commit("dev", {"main.c": 'int puts(const char*);int main(){puts("committed");return 0;}\n', "old.txt": "x", "Makefile": "out/app: main.c\n\tmkdir -p out && cc -o out/app main.c\n", ".gitignore": "out/\n"})
+    clone = trains.folder("dev")
+    (clone / "main.c").write_text('int puts(const char*);int main(){puts("not committed");return 0;}\n')
+    (clone / "old.txt").unlink()
+    (clone / "new.txt").write_text("new")
+    before = sh("git", "-C", str(clone), "status", "--porcelain")
+    sha = build_command.snapshot(clone)
+    assert sh("git", "-C", str(clone), "status", "--porcelain") == before
+    await board.send(1, "dev", sha)
+    # The command is there for the project's own scripts too, and only runs what it is given.
+    state, text = await board.run(1, sha, "pwd; ls ..; pb-build -r x -- make -C .. && echo $GRADLE_USER_HOME", slot="agent-7", subdir="sub", results=["out/app", "none"])
+    assert (state["end"], state["exit_code"], state["results_missing"], state["results_error"]) == ("exited", 0, ["none"], ""), text
+    assert "/build/app/sub\n" in text and "new.txt" in text and "old.txt" not in text and "/plainboard/cache/gradle/agent-7" in text
+    build = f"{board.count:08x}"
+    archive = tmp_path / "results.tar.gz"
+    archive.write_bytes((await board.call("GET", f"/builds/{build}/results?offset=0&limit=4000000")).content)
+    assert archive.stat().st_size == state["results_bytes"] and build_command.unpack(archive, clone) == []
+    assert sh(str(clone / "out/app")) == "not committed"
 
 
 async def test_a_build_sees_the_refs_and_submodules_of_the_clone(board, tmp_path):

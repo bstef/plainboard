@@ -7,6 +7,7 @@ on:
     paths:
       - runner/plainboard_runner/builder/**
       - runner/plainboard_runner/build_source.py
+      - runner/plainboard_runner/build_command.py
       - runner/plainboard_runner/connect.py
       - runner/plainboard_runner/selfupdate.py
       - runner/tests_e2e/**

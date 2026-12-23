@@ -1750,6 +1750,12 @@ class Build(Base):
     peak_memory_mb: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # what it did need
     cpu_seconds: Mapped[float] = mapped_column(Float, default=0, server_default="0")
     grew_mb: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    family: Mapped[str] = mapped_column(String(200), default="", server_default="")  # the command without its arguments: similar ones need about the same
+    # Only an agent's own (orchestration/agent_builds.py):
+    owner: Mapped[str] = mapped_column(String(60), default="", server_default="")  # who waits for it: "run:<id>" or "job:<its id on the runner>"
+    subdir: Mapped[str] = mapped_column(String(1000), default="", server_default="")
+    results: Mapped[list[str] | None] = mapped_column(JSON)  # patterns of the files it brings back
+    log_no: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # counts up when its output begins anew
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)

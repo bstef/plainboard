@@ -44,6 +44,7 @@ from ..services.errors import ServiceError
 from ..services.runners import short
 from ..services.util import truncate
 from . import inbox, prompts
+from .agent_builds import AgentBuilds, sources
 from .build_servers import BuilderRefused, BuildServers
 from .runner_client import RunnerError, RunnerRefused, RunnerUnavailable, UpdateRefused
 from .tunnel import Tunnel
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 BUSY_SECONDS, IDLE_SECONDS = 3.0, 30.0  # between looks: while there are builds, and otherwise
+AGENT_SECONDS = 1.0  # ... while an agent waits for one of its own: some take only seconds
 AWAY_SECONDS = 120.0  # a line broken for less: its builds go on there and the output is caught up
 GRACE_SECONDS = 30.0  # a server away this short (also just after the app started) is waited for before the runner takes over
 TESTING_SECONDS = 120.0  # ... and one that connected this short ago and still tests itself
@@ -83,6 +85,8 @@ class Builds:
         self._runs = runs
         self.servers = BuildServers(runs.runners)
         self.keys: set[str] = set()  # jobs that are builds
+        self.agents = AgentBuilds(self)  # those agents start themselves
+        self._agent_waits = False
         self._task: asyncio.Task[None] | None = None
         self._wake = asyncio.Event()
         self._tasks: dict[tuple[str, int], asyncio.Task[None]] = {}  # (what, server or project) -> being looked at (_begin)
@@ -114,7 +118,7 @@ class Builds:
             if waited:
                 self.keys |= set(await s.scalars(select(Build.key).where(Build.key.in_(waited))))
             for build in builds:
-                if build.key not in waited:
+                if build.key not in waited and build.kind != build_service.AGENT:  # whether an agent still waits is seen soon (AgentBuilds.sweep)
                     build.status, build.end, build.stop, build.finished_at = BuildStatus.DONE, "stopped", build_service.CANCELLED, utcnow()
                     build.reason = "Nothing waited for its result any more."
                 elif build.on_runner and build.status == BuildStatus.PREPARING:
@@ -152,7 +156,7 @@ class Builds:
             except Exception:
                 log.exception("Looking at the builds failed")
             try:
-                await asyncio.wait_for(self._wake.wait(), BUSY_SECONDS if busy or self._new or self._testing() else IDLE_SECONDS)
+                await asyncio.wait_for(self._wake.wait(), (AGENT_SECONDS if self._agent_waits else BUSY_SECONDS) if busy or self._new or self._testing() else IDLE_SECONDS)
             except TimeoutError:
                 pass
 
@@ -171,7 +175,10 @@ class Builds:
                 self._cleaned = time.monotonic()
                 await s.execute(delete(Build).where(Build.status == BuildStatus.DONE, Build.finished_at < utcnow() - KEEP))
                 await s.commit()
-            rows = (await s.execute(select(Build.status, Build.server_id, Build.on_runner, Build.project_id).where(Build.status.in_(ACTIVE_BUILDS)))).all()
+            rows = (await s.execute(select(Build.status, Build.server_id, Build.on_runner, Build.project_id, Build.kind).where(Build.status.in_(ACTIVE_BUILDS)))).all()
+            self._agent_waits = any(r.kind == build_service.AGENT for r in rows)
+            if self._agent_waits:
+                await self.agents.sweep(s)
         given = [r for r in rows if r.status != BuildStatus.QUEUED]
         used = {r.server_id for r in given if r.server_id is not None}
         for server_id in used | self._new:
@@ -331,11 +338,12 @@ class Builds:
 
     async def submit(
         self, project: Project, repo: Repository, *, key: str, kind: str, slot: str, commit: str, command: str, pack: dict[str, str], here: dict[str, Any],
-        seconds: int | None = None, agent_id: int | None = None, task_id: int | None = None,
+        seconds: int | None = None, agent_id: int | None = None, task_id: int | None = None, neighbours: list[tuple[Repository, str]] | None = None, **more: Any,
     ) -> JobState | None:  # fmt: skip
         """Queue a command on ``commit``. None: this project does not build on servers (its switch is off, or its
         runner is too old), so the caller runs it as ever. ``pack``: where the project's runner has the commit
-        ({train} or {workspace, folder}); ``here``: how it runs on that runner as the last resort."""
+        ({train} or {workspace, folder}); ``here``: how it runs on that runner as the last resort; ``neighbours``: other
+        repositories it needs next to its own, with their commits; ``more``: further columns of an agent's own build."""
         if not build_service.enabled(project) or not self.servers.runner_ready(project.id) or not re.match(NAME, repo.name) or not re.match(SHA, commit):
             return None
         try:
@@ -346,13 +354,17 @@ class Builds:
             raise
         async with self._runs._sm() as s:
             memory, cpus, disk = await build_service.needs(s, repo.id, command)
+            if kind == build_service.AGENT:
+                here = {**here, "log": state.log_path}
             build = Build(
                 key=key, project_id=project.id, repository_id=repo.id, agent_id=agent_id, task_id=task_id, kind=kind, slot=slot, command=command,
-                sources=[{"repository": repo.id, "folder": repo.name, "commit": commit, **pack}], here=here, seconds=seconds, fails={}, memory_mb=memory, cpus=cpus, disk_mb=disk,
+                sources=sources(repo, neighbours or [], commit, pack), here=here, seconds=seconds, memory_mb=memory, cpus=cpus, disk_mb=disk,
+                family=build_service.family(command), **{"fails": {}, **more},
             )  # fmt: skip
             s.add(build)
             await s.commit()
-            self.keys.add(key)
+            if kind != build_service.AGENT:  # no job is one
+                self.keys.add(key)
             await self._tell(s, build)
         self.wake()
         return state
@@ -418,7 +430,7 @@ class Builds:
                 async with lock:
                     given = await self._set(
                         s, b, Build.status == BuildStatus.QUEUED, status=BuildStatus.PREPARING, attempts=b.attempts + 1, server_id=server_id, on_runner=server_id is None,
-                        server_name=servers[server_id].name if server_id is not None else "", reason=b.reason if b.reason in AGAIN.values() else "",
+                        server_name=servers[server_id].name if server_id is not None else "", reason=self._kept(b),
                     )  # fmt: skip
                     if given:
                         self._giving[build_id] = asyncio.create_task(self._give(build_id, server_id), name=f"build-{build_id}")
@@ -429,7 +441,12 @@ class Builds:
     def _runner_name(self, project_id: int) -> str:
         return str(self._runs.runners.runner_id(project_id) or "built-in")
 
-    def _usable(self, project: Project, server: BuildServer, build_id: int | None = None) -> bool:
+    @staticmethod
+    def _kept(b: Build) -> str:
+        """What is said about it for good: that it ran again, or why only the runner can run it."""
+        return b.reason if b.reason in AGAIN.values() else b.here.get("why", "")
+
+    def _usable(self, project: Project, server: BuildServer, b: Build) -> bool:
         """May the project build there, and can the server take something now? Asked again when a build goes there."""
         return (
             build_service.enabled(project)
@@ -439,7 +456,8 @@ class Builds:
             and project.id not in (server.forget or [])  # what is there is a deleted project's with the same id
             and self.servers.state(server)[0] == "connected"
             and server.id not in self.servers.updating
-            and self._avoid.get((build_id or 0, server.id), 0) <= time.monotonic()
+            and self._avoid.get((b.id, server.id), 0) <= time.monotonic()
+            and (b.kind != build_service.AGENT or self.servers.takes_agents(server.id))
         )
 
     def _soon(self, server: BuildServer) -> bool:
@@ -460,11 +478,12 @@ class Builds:
             why = "Waits for a build server: none is shared with this project."
         elif not fit:
             why = "Waits: the project's image or setup script fails on the build servers until one of them changes."
-        falls_back = settings.fallback == "runner" or not settings.enabled or bool(b.fails.get("code"))
+        only_here = bool(b.fails.get("code") or b.fails.get("here"))
+        falls_back = settings.fallback == "runner" or not settings.enabled or only_here
         return build_service.Waiting(
             id=b.id, project=b.project_id, kind=b.kind, waited=(now - b.created_at).total_seconds(), memory_mb=b.memory_mb, cpus=b.cpus, place=(b.repository_id, b.slot),
-            servers=frozenset(x.id for x in fit if self._usable(project, x, b.id)), soon=any(self._soon(x) for x in fit),
-            runner=self._runner_name(b.project_id) if falls_back else None, must=falls_back and bool(b.fails.get("runner") or b.fails.get("code")), why=why,
+            servers=frozenset(x.id for x in fit if self._usable(project, x, b)), soon=any(self._soon(x) for x in fit),
+            runner=self._runner_name(b.project_id) if falls_back else None, must=falls_back and bool(b.fails.get("runner") or only_here), why=why,
         )  # fmt: skip
 
     async def _waits(self, s: AsyncSession, b: Build, why: str) -> None:
@@ -506,14 +525,15 @@ class Builds:
             project = await s.get(Project, b.project_id) if b else None
             if b is None or project is None or b.status != BuildStatus.PREPARING:
                 return
-            if server is None or not self._usable(project, server, build_id):
+            if server is None or not self._usable(project, server, b):
                 await self._again(s, b, "")
                 return
             settings = build_service.settings_of(project)
             released = secret_service.env([x for x in await permissions.secrets(s, project) if x.name in settings.secrets]) if settings.secrets else {}
             spec = BuildSpec(
                 id=b.key, project=project.id, slot=b.slot, sources=[BuildSource(repository=x["repository"], folder=x["folder"], commit=x["commit"]) for x in b.sources],
-                cwd=b.sources[0]["folder"], command=b.command, environment=BuildEnvironment(image=settings.image, setup_script=project.setup_script or ""), env=released,
+                cwd=b.sources[0]["folder"], command=b.command, environment=BuildEnvironment(image=settings.image, setup_script=project.setup_script or ""), env={**b.here.get("env", {}), **released},
+                subdir=b.subdir, results=b.results or [],
                 memory_mb=max(min(b.memory_mb, build_service.memory_of(server)), 256), disk_mb=b.disk_mb, seconds=b.seconds,
                 cpus=(server.limits or {}).get("cpus"),
             )  # fmt: skip
@@ -601,7 +621,9 @@ class Builds:
                 return
             here = b.here
             try:
-                if "train" in here:
+                if b.kind == build_service.AGENT:
+                    pass  # its command waits for this and runs it (AgentBuilds.state)
+                elif "train" in here:
                     credentials = await permissions.credentials(s, project)
                     await s.commit()
                     await self._runs.runners.of(project.id).check_train(
@@ -683,8 +705,9 @@ class Builds:
             await self._forget_there(b.server_id, b.key)
         self._copied.pop(b.key, None)
         status = BuildStatus.RUNNING if state.phase != "preparing" else BuildStatus.PREPARING
-        if not await self._set(s, b, Build.status != BuildStatus.DONE, server_id=server_id, server_name=server.name, reason="", status=status, started_at=b.started_at or utcnow()):
+        if not await self._set(s, b, Build.status != BuildStatus.DONE, server_id=server_id, server_name=server.name, reason="", status=status, started_at=b.started_at or utcnow(), log_no=Build.log_no + 1):
             return False
+        self.agents.anew(b.key)
         await self._tell(s, b)
         return True
 
@@ -701,6 +724,8 @@ class Builds:
         complete = await self._copy(s, b, client, state)
         if state.end is None or not complete:
             return
+        if state.end == "exited" and not self.agents.collected(b, b.server_id, state):
+            return
         if state.started_at and state.finished_at:  # by its own clock, which may differ from this one
             b.started_at = utcnow() - timedelta(seconds=max(state.finished_at - state.started_at, 0))
         b.peak_memory_mb, b.cpu_seconds, b.grew_mb = state.peak_memory_mb, state.cpu_seconds, state.disk_mb
@@ -711,7 +736,7 @@ class Builds:
 
     async def _began(self, s: AsyncSession, b: Build) -> None:
         """The command runs: from now on it takes time. A job of an agent counts from here too, not from the queue."""
-        if not await self._set(s, b, Build.status == BuildStatus.PREPARING, status=BuildStatus.RUNNING, started_at=utcnow(), reason=b.reason if b.reason in AGAIN.values() else ""):
+        if not await self._set(s, b, Build.status == BuildStatus.PREPARING, status=BuildStatus.RUNNING, started_at=utcnow(), reason=self._kept(b)):
             return
         await s.execute(update(Job).where(Job.runner_id == b.key, Job.status == JobStatus.RUNNING).values(created_at=b.started_at))
         await s.commit()
@@ -722,7 +747,7 @@ class Builds:
             await self._follow_on_runner(s, project_id)
 
     async def _follow_on_runner(self, s: AsyncSession, project_id: int) -> None:
-        q = select(Build).where(Build.project_id == project_id, Build.on_runner, Build.status.in_((BuildStatus.PREPARING, BuildStatus.RUNNING)))
+        q = select(Build).where(Build.project_id == project_id, Build.on_runner, Build.kind != build_service.AGENT, Build.status.in_((BuildStatus.PREPARING, BuildStatus.RUNNING)))
         builds = [b for b in await s.scalars(q.execution_options(populate_existing=True)) if b.id not in self._giving]
         runner = self._runs.runners.of(project_id)
         await s.commit()
@@ -792,6 +817,7 @@ class Builds:
     async def _new_log(self, b: Build) -> None:
         """It starts anew: so does its log."""
         self._copied.pop(b.key, None)
+        self.agents.anew(b.key)
         if b.on_runner:
             return
         try:
@@ -816,7 +842,7 @@ class Builds:
     async def _again(self, s: AsyncSession, b: Build, why: str) -> None:
         await s.commit()
         await self._new_log(b)
-        if not await self._set(s, b, Build.status != BuildStatus.DONE, **self._queued(why)):
+        if not await self._set(s, b, Build.status != BuildStatus.DONE, **self._queued(why), log_no=Build.log_no + 1):
             return
         await self._tell(s, b)
         self.wake()
@@ -881,21 +907,23 @@ class Builds:
         server_id, key = b.server_id, b.key
         code = exit_code if exit_code is not None else EXIT_CODES.get(stop, 1)
         await s.commit()
-        if not b.on_runner:
+        mine = b.kind == build_service.AGENT
+        if not b.on_runner or mine:
             try:
                 await self._runs.runners.of(b.project_id).end_mirror(key, code)
             except RunnerRefused as exc:
-                if exc.status == 404 and end == "exited":  # the runner restarted: its log is copied once more
+                if exc.status == 404 and end == "exited" and not b.on_runner:  # the runner restarted: its log is copied once more
                     await self._runs.runners.of(b.project_id).mirror_job(key)
                     self._copied.pop(key, None)
                     return False
             except RunnerError:
-                if stop != build_service.CANCELLED:
+                if stop != build_service.CANCELLED and not b.on_runner:
                     raise  # with the next look
-        values = {"status": BuildStatus.DONE, "end": end, "exit_code": exit_code, "stop": stop, "finished_at": utcnow(), "reason": reason or (b.reason if b.reason in AGAIN.values() else "")}
+        values = {"status": BuildStatus.DONE, "end": end, "exit_code": exit_code, "stop": stop, "finished_at": utcnow(), "reason": reason or self._kept(b)}
         if not await self._set(s, b, Build.status != BuildStatus.DONE, **values):
             return False
         self._copied.pop(key, None)
+        self.agents.anew(key)
         self._later.pop(b.id, None)
         self._given.pop(b.id, None)
         for pair in [p for p in self._avoid if p[0] == b.id]:
@@ -905,11 +933,12 @@ class Builds:
         if tell_job and end != "exited" and not (b.on_runner and end == "lost"):
             await self._runs.build_without_result(s, b)
         await self._tell(s, b)
-        self._runs.wake_landing(b.repository_id)
+        if not mine:
+            self._runs.wake_landing(b.repository_id)
         self.wake()
         return True
 
-    async def cancel(self, s: AsyncSession, build: Build, by: str = "", *, tell_job: bool = True) -> None:
+    async def cancel(self, s: AsyncSession, build: Build, by: str = "", *, tell_job: bool = True, why: str = "") -> None:
         """Ended at once, whatever it was doing; the server is told, and told again when it is back."""
         if build.status == BuildStatus.DONE:
             return
@@ -917,12 +946,12 @@ class Builds:
         await s.refresh(build)
         self._ending.add(build.id)
         try:
-            await self._cancel(s, build, by, tell_job)
+            await self._cancel(s, build, why or (f"Cancelled by {by}." if by else "Cancelled."), tell_job)
         finally:
             self._ending.discard(build.id)
 
-    async def _cancel(self, s: AsyncSession, build: Build, by: str, tell_job: bool) -> None:
-        if build.on_runner:
+    async def _cancel(self, s: AsyncSession, build: Build, why: str, tell_job: bool) -> None:
+        if build.on_runner and build.kind != build_service.AGENT:  # an agent's command stops it when it hears of it
             build.stop = build_service.CANCELLED  # what ends now is no result of the code (_follow_on_runner)
             await s.commit()
             try:
@@ -932,7 +961,7 @@ class Builds:
                 build.stop = ""
                 await s.commit()
                 raise ServiceError(f"Could not stop the build: {exc}") from exc
-        await self._finish(s, build, "stopped", stop=build_service.CANCELLED, reason=f"Cancelled by {by}." if by else "Cancelled.", tell_job=tell_job)
+        await self._finish(s, build, "stopped", stop=build_service.CANCELLED, reason=why, tell_job=tell_job)
 
     async def project_goes(self, s: AsyncSession, project_id: int) -> None:
         for build in list(await s.scalars(select(Build).where(Build.project_id == project_id, Build.status.in_(ACTIVE_BUILDS)))):

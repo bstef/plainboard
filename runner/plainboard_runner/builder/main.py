@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response
-from plainboard_protocol.builds import BUILDER_ROLE, SHA, BuilderLimits, BuilderStatus, BuildHeads, BuildHeadsSpec, BuildsKnown, BuildSpec, BuildState
+from plainboard_protocol.builds import AGENT_FEATURE, BUILDER_ROLE, SHA, BuilderLimits, BuilderStatus, BuildHeads, BuildHeadsSpec, BuildsKnown, BuildSpec, BuildState
 from plainboard_protocol.tunnel import FLOW_FEATURE
 
 from .. import connect, updates
@@ -33,7 +33,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         raise RuntimeError("PLAINBOARD_URL and PLAINBOARD_BUILDER_TOKEN are needed")
     engine = app.state.engine = Engine(Docker())
     engine.begin()
-    line = asyncio.create_task(connect.serve(connect.APP_URL, config.TOKEN, path=config.CONNECT_PATH, role=BUILDER_ROLE, features=[FLOW_FEATURE]))
+    line = asyncio.create_task(connect.serve(connect.APP_URL, config.TOKEN, path=config.CONNECT_PATH, role=BUILDER_ROLE, features=[FLOW_FEATURE, AGENT_FEATURE]))
     try:
         yield
     finally:
@@ -112,6 +112,13 @@ def _known(build_id: str, engine: Engine) -> None:
 async def build_output(build_id: str, offset: int = Query(0, ge=0), limit: int = Query(1024 * 1024, ge=1), engine: Engine = Own) -> Response:
     _known(build_id, engine)
     return Response(await asyncio.to_thread(engine.read_output, build_id, offset, min(limit, MAX_READ)), media_type="application/octet-stream")
+
+
+@router.get("/builds/{build_id}/results")
+async def build_results(build_id: str, offset: int = Query(0, ge=0), limit: int = Query(1024 * 1024, ge=1), engine: Engine = Own) -> Response:
+    """The result files as a .tar.gz (BuildState.results_bytes), once the build ended."""
+    _known(build_id, engine)
+    return Response(await asyncio.to_thread(engine.read_results, build_id, offset, min(limit, MAX_READ)), media_type="application/octet-stream")
 
 
 @router.post("/builds/{build_id}/stop")
