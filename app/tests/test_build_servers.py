@@ -396,6 +396,116 @@ def test_what_a_machine_did_never_fails_a_check(client, project, farm, end):
     assert len(told) == (end == "environment") and not any("box" in t or "offline" in t for t in inbox(client, pid))
 
 
+def big(farm: Farm, server_id: int, memory_mb: int) -> None:
+    farm.boxes[server_id].machine = farm.boxes[server_id].machine.model_copy(update={"memory_mb": memory_mb, "cpus": 32})
+    farm.set(BuildServer, {"machine": farm.boxes[server_id].machine.model_dump(mode="json")}, BuildServer.id == server_id)
+    farm.look()
+
+
+def runs_with(farm: Farm, box: FakeBuilder, key: str, needs: int) -> list[int]:
+    """The memory it got each time, until ``needs`` was there or the project's runner has it."""
+    while key in box.builds and box.specs[-1].memory_mb < needs:
+        box.builds[key] = box.builds[key].model_copy(update={"phase": "ended", "end": "memory", "peak_memory_mb": box.specs[-1].memory_mb * 3 // 4})
+        farm.look(2)
+    return [x.memory_mb for x in box.specs]
+
+
+def test_a_build_gets_all_a_server_has_before_the_runner(client, project, farm):
+    pid = project["id"]
+    server_id, box = farm.add()
+    big(farm, server_id, 122_000)
+    check_waits(client, farm, pid)
+    farm.set(Build, {"memory_mb": 4096})  # as learned from quick runs; it needs 12 GB
+    farm.look()
+    key = key_of(farm)
+    assert runs_with(farm, box, key, 12_288) == [4096, 28_975] and not farm.runner.check_specs
+    box.ends(key)
+    farm.look()
+    (build,) = farm.listed(pid)
+    assert (build["end"], build["server"], build["attempts"]) == ("exited", "Big box", 2)
+    assert client.portal.call(_needs, "./ci.sh")[0] == 8192  # twice what was not enough, although the peak seen was lower
+
+
+@pytest.mark.parametrize("fallback", ["runner", "wait"])
+def test_only_what_no_server_has_memory_for_goes_to_the_runner(client, project, farm, fallback):
+    pid = project["id"]
+    small_id, small = farm.add("Small box")
+    server_id, box = farm.add()
+    big(farm, small_id, 8000)
+    big(farm, server_id, 122_000)
+    check_waits(client, farm, pid, fallback=fallback)
+    farm.set(Build, {"memory_mb": 4096})
+    farm.leave(server_id, 3600)
+    farm.look()
+    key = key_of(farm)
+    farm.connect(server_id)
+    farm.look()
+    small.ends(key, "memory", None)
+    farm.look(2)
+    assert runs_with(farm, box, key, 10**6) == [28_975, 115_900] and len(small.specs) == 1
+    (build,) = farm.listed(pid)
+    assert (len(farm.runner.check_specs), build["reason"]) == ((1, queue.AGAIN["memory"]) if fallback == "runner" else (0, queue.NO_MEMORY))
+
+
+def test_a_tool_that_gives_up_for_want_of_memory_runs_again_until_it_had_all(client, project, farm):
+    pid = project["id"]
+    server_id, box = farm.add()
+    big(farm, server_id, 122_000)
+    check_waits(client, farm, pid)
+    farm.look()
+    key = key_of(farm)
+
+    def fails() -> dict:
+        box.says(key, "> java.lang.OutOfMemoryError: Java heap space\nBUILD FAILED\n")
+        box.ends(key, code=1)
+        box.builds[key] = box.builds[key].model_copy(update={"peak_memory_mb": box.specs[-1].memory_mb // 4})
+        farm.look(2)
+        return farm.listed(pid)[0]
+
+    assert (fails()["status"], [x.memory_mb for x in box.specs]) == ("running", [28_975, 115_900])
+    build = fails()
+    assert (build["status"], build["end"], build["exit_code"], build["server"]) == ("done", "exited", 1, "Big box")
+    assert client.portal.call(_needs, "./ci.sh")[0] == 34_770  # its peak, not the whole server
+
+
+def test_what_tells_a_want_of_memory_from_a_failing_test():
+    short = build_service.short_of_memory
+    assert short("OpenJDK: java.lang.OutOfMemoryError: Java heap space", 1, 1100, 4096) and short("fork: Cannot allocate memory", 2, 0, 4096)
+    rustc = "error: could not compile `api`\n  process didn't exit successfully: `rustc` (signal: 9, SIGKILL: kill)\n"
+    assert short(rustc, 101, 3500, 4096) and short("", 137, 3900, 4096)
+    assert not short(rustc, 101, 300, 4096)  # somebody else killed it
+    assert not short("java.lang.OutOfMemoryError: Java heap space", 1, 2000, 28_000)  # a heap of its own fixed size
+    assert not short("java.lang.OutOfMemoryError: Metaspace", 1, 3000, 4096) and not short("FAILED test_a.py - assert 1 == 2", 1, 4000, 4096)
+
+
+def test_the_need_is_the_highest_of_the_last_days(client, project, farm):
+    pid = project["id"]
+    farm.add()
+    check_waits(client, farm, pid)
+
+    async def ran(peaks: list[int], days: float, **more) -> None:
+        async with sessionmaker()() as s:
+            b = await s.scalar(select(Build).order_by(Build.id).limit(1))
+            for peak in peaks:
+                values = {"end": "exited", "status": "done", "peak_memory_mb": peak, "memory_mb": 29_000, "fails": {}, **more}
+                s.add(Build(key=f"{time.monotonic_ns():032x}", project_id=pid, repository_id=b.repository_id, kind="check", slot="checks", command="./ci.sh", created_at=utcnow() - timedelta(days=days), **values))
+            await s.commit()
+
+    client.portal.call(ran, [90_000], 5)  # too long ago
+    client.portal.call(ran, [10_000], 2)
+    client.portal.call(ran, [2000] * 8, 1)  # warm
+    assert client.portal.call(_needs, "./ci.sh")[0] == 12_000
+    farm.set(Build, {"created_at": utcnow() - timedelta(days=5)}, Build.peak_memory_mb == 10_000)
+    assert client.portal.call(_needs, "./ci.sh")[0] == 2400
+
+    async def ended_on_the_runner() -> None:
+        await ran([9000], 1, on_runner=True, fails={"memory": 1, "had": 15_000})
+
+    client.portal.call(ended_on_the_runner)
+    assert client.portal.call(_needs, "./ci.sh")[0] == 29_000
+    assert [build_service.start_memory(x) for x in (0, 8000, 32_000, 122_000, 500_000)] == [4096, 4096, 8000, 30_500, 32_768]
+
+
 def test_refs_and_submodules_go_along_and_what_no_server_can_have_runs_on_the_runner(client, project, farm):
     pid = project["id"]
     _, box = farm.add()

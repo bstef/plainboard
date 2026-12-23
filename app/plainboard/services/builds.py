@@ -43,8 +43,11 @@ ARM = ("aarch64", "arm64")
 MAX_OWN = 10  # servers of one person
 # What a build is expected to need until the same command ran in the same repository.
 DEFAULT_MEMORY_MB, DEFAULT_CPUS = 4096, 2.0
+START_SHARE, MOST_START_MB = 0.25, 32 * 1024  # of the largest server, if that is more than the default
 MIN_MEMORY_MB = 512
-MEMORY_MARGIN = 1.2  # over the highest of the last runs
+MEMORY_MARGIN = 1.2  # over the highest of the last days
+MEMORY_DAYS = timedelta(days=4)  # longer than a weekend; after that an extreme run is forgotten
+MEMORY_STEP = 4  # so many times what was not enough
 LAST_RUNS = 5
 RESERVE_MB, RESERVE_SHARE = 512, 0.05  # of a machine without a memory limit, left to its system
 HALF_LIFE = 3600.0  # seconds after which build time counts half towards a project's share
@@ -482,16 +485,56 @@ def family(command: str) -> str:
     return "; ".join(found)[:200]
 
 
-async def needs(session: AsyncSession, repository_id: int, command: str) -> tuple[int, float, int]:
+def start_memory(largest: int) -> int:
+    """For a command that never ran here. ``largest``: what the largest server has for builds."""
+    return max(DEFAULT_MEMORY_MB, min(int(largest * START_SHARE), MOST_START_MB))
+
+
+def more_memory(had: int, peak: int, largest: int) -> int:
+    """For a build that ``had`` too little. Few big steps, each is a whole run: the last one is all there is."""
+    step = max(had * MEMORY_STEP, start_memory(largest), int(peak * 1.5))
+    return largest if step * 2 >= largest else step
+
+
+def learned_memory(peak: int, fails: dict[str, Any], memory_mb: int) -> int:
+    """What a run says the next one needs. The peak is only sampled, so what was too little counts too (``had``)."""
+    return max(int(peak * MEMORY_MARGIN), min(int(fails.get("had") or 0) * 2, memory_mb))
+
+
+# A tool that gave up for want of memory. Not what more memory does not help: metaspace, threads, too large an array.
+GAVE_UP = re.compile(
+    r"OutOfMemoryError(?!: (?:Metaspace|Compressed class space|Requested array size|unable to create))|Java heap space|GC overhead limit exceeded"
+    r"|insufficient memory for the Java Runtime|heap out of memory|cannot allocate memory|memory allocation of \d+ bytes failed|std::bad_alloc"
+    r"|virtual memory exhausted|runtime: out of memory|^MemoryError\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+# A child that was killed, by the kernel or by anybody.
+KILLED = re.compile(r"\bSIGKILL\b|\bsignal:? 9\b|Killed signal terminated|\b(?:exit (?:code|status):?|Error) 137\b|\bKilled\s*$", re.MULTILINE)
+
+
+def short_of_memory(output: str, exit_code: int, peak: int, had: int) -> bool:
+    """Did a command that failed by itself fail for want of memory? By the end of its output, and only if it used a
+    good part of what it had: tools take a share of that for themselves (Java a quarter)."""
+    if GAVE_UP.search(output) and (not peak or peak * 8 >= had):
+        return True
+    return peak * 2 >= had and (exit_code == 137 or bool(KILLED.search(output)))
+
+
+async def needs(session: AsyncSession, repository_id: int, command: str, largest: int = 0) -> tuple[int, float, int]:
     """Memory (MB), CPUs and disk (MB) this command will need here: from its last runs, else from those of similar
-    commands (``family``), else a default."""
+    commands (``family``), else a default. Memory from the highest of the last days: a run in a warm folder needs
+    far less than the next one in a cold folder."""
     runs: list[Build] = []
+    memory = 0
     for same in (Build.command == command, Build.family == family(command)):
         q = select(Build).where(Build.repository_id == repository_id, same, Build.end == "exited", Build.on_runner.is_(False)).order_by(Build.id.desc()).limit(LAST_RUNS)
-        if runs := list(await session.scalars(q)):
+        runs = list(await session.scalars(q))
+        lately = select(Build.peak_memory_mb, Build.fails, Build.memory_mb, Build.end, Build.on_runner).where(Build.repository_id == repository_id, same, Build.created_at >= utcnow() - MEMORY_DAYS)
+        seen = [learned_memory(peak, fails or {}, had) for peak, fails, had, end, on_runner in await session.execute(lately) if (fails or {}).get("had") or end == "exited" and not on_runner]
+        memory = max(seen or [learned_memory(b.peak_memory_mb, b.fails or {}, b.memory_mb) for b in runs], default=0)
+        if runs or memory:
             break
-    peak = max((b.peak_memory_mb for b in runs), default=0)
-    memory = max(int(peak * MEMORY_MARGIN), MIN_MEMORY_MB) if peak else DEFAULT_MEMORY_MB
+    memory = max(memory, MIN_MEMORY_MB) if memory else start_memory(largest)
     used = [b.cpu_seconds / took for b in runs if b.cpu_seconds and (took := seconds(b))]
     return memory, max(round(max(used), 1), 0.5) if used else DEFAULT_CPUS, max((b.grew_mb for b in runs), default=0)
 
@@ -555,6 +598,7 @@ class Choice:
 
 NO_SERVER = "Waits for a build server: none that this project may use is ready."
 SOON = "Waits for a build server that is just connecting."
+LARGER = "Waits for a build server with more memory: what the ready ones have was not enough."
 FULL = "Waits for free memory on a build server."
 BUSY = "Waits for free CPU on a build server: other builds of this project are running."
 SAME_PLACE = "Waits for another build that uses the same folder."

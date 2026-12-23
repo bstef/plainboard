@@ -283,7 +283,7 @@ def test_similar_commands_start_from_what_the_last_ones_needed(client, desk):
     farm.look()
     box.ends(call.id)
     farm.look()
-    for command, memory in (("cargo test one", 7200), ("cargo test --all", 7200), ("cargo doc", build_service.DEFAULT_MEMORY_MB)):
+    for command, memory in (("cargo test one", 7200), ("cargo test --all", 7200), ("cargo doc", 7600)):
         call = desk.command()
         call.start(command)
         farm.look()
