@@ -43,9 +43,10 @@ class Store:
         return (self.folder / "HEAD").exists()
 
     async def _start(self, *args: str, env: dict[str, str] | None = None) -> asyncio.subprocess.Process:
-        nobody = {"user": "nobody", "group": "nogroup", "extra_groups": []} if config.AS_ROOT else {}
+        # Not subprocess's own ``user``: uvicorn's event loop (uvloop) does not know it.
+        nobody = ["setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups", "--no-new-privs"] if config.AS_ROOT else []
         return await asyncio.create_subprocess_exec(
-            "git", *OPTIONS, *args,
+            *nobody, "git", *OPTIONS, *args,
             cwd="/",
             env={
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -59,7 +60,6 @@ class Store:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            **nobody,
         )  # fmt: skip
 
     async def _git(self, *args: str, stdin: str = "", env: dict[str, str] | None = None) -> str:
