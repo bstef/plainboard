@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import struct
 from collections.abc import Awaitable, Callable
 
 import anyio
@@ -57,7 +58,8 @@ async def serve(
         with contextlib.suppress(RuntimeError):
             await websocket.close(code=CLOSE_PROTOCOL)
         return
-    tunnel.flow = "flow" in (hello.get("features") or [])
+    features = hello.get("features")
+    tunnel.flow = isinstance(features, list) and "flow" in features
 
     async def ping() -> None:
         while True:
@@ -88,7 +90,7 @@ async def serve(
                 reason = "it left"
                 break
             tunnel.feed(message["text"] if message.get("text") is not None else message["bytes"])
-    except (WebSocketDisconnect, RuntimeError, ValueError, TunnelClosed) as exc:
+    except (WebSocketDisconnect, RuntimeError, ValueError, TunnelClosed, TypeError, AttributeError, KeyError, struct.error) as exc:  # the last ones: it sent nonsense
         reason = type(exc).__name__
     finally:
         log.info("%s %s: connection ended: %s", what, machine_id, reason)

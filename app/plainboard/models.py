@@ -168,10 +168,13 @@ class BuildServer(Timestamps, Base):
 
     __tablename__ = "build_servers"
     id: Mapped[int] = mapped_column(primary_key=True)
+    owner_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))  # a person's own (None: the installation's)
+    owner: Mapped[User | None] = relationship(lazy="joined")
     name: Mapped[str] = mapped_column(String(100))
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)  # sha256 of the token, which is shown once
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())  # off: takes nothing new, what runs there ends
-    # Whose projects may build here: all, those of the people in ``user_ids`` (they own them), or ``project_ids``.
+    # Whose projects may build here: all, those of the people in ``user_ids`` (they own them), or ``project_ids``; of a
+    # person's own also "private". Its owner's projects always may, other people's only once they chose it (services/builds.may_use).
     share: Mapped[str] = mapped_column(String(20), default="all", server_default="all")
     user_ids: Mapped[list[int]] = mapped_column(JSON, default=list)
     project_ids: Mapped[list[int]] = mapped_column(JSON, default=list)
@@ -1740,6 +1743,7 @@ class Build(Base):
     stop: Mapped[str] = mapped_column(String(20), default="", server_default="")  # why it was stopped: cancelled | limit
     server_id: Mapped[int | None] = mapped_column(ForeignKey("build_servers.id", ondelete="SET NULL"), index=True)
     server_name: Mapped[str] = mapped_column(String(100), default="", server_default="")  # stays when the server is removed
+    given: Mapped[list[int] | None] = mapped_column(JSON)  # every server it was given to: only these may say anything about it
     on_runner: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # the last resort: the project's runner runs it
     attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     fails: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # BuildEnd of the machine -> how often

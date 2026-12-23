@@ -163,7 +163,7 @@ class AgentBuilds:
             raise ServiceError("Its result files are gone", 409)
         await s.commit()
         client, size = self._builds.servers.client(found[0]), found[2].results_bytes
-        first = await client.results(key, offset, CHUNK) if offset < size else b""
+        first = await client.results(key, offset, min(CHUNK, size - offset)) if offset < size else b""
 
         async def pieces() -> AsyncIterator[bytes]:
             at, piece = offset, first
@@ -171,7 +171,7 @@ class AgentBuilds:
                 yield piece
                 at += len(piece)
                 self._heard[key] = time.monotonic()
-                piece = await client.results(key, at, CHUNK) if at < size else b""
+                piece = await client.results(key, at, min(CHUNK, size - at)) if at < size else b""
 
         return size, pieces()
 

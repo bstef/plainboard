@@ -1823,12 +1823,15 @@ class RunnerCreated(BaseModel):
 # --- build servers (#299) -------------------------------------------------------------------
 
 
+BuildServerShare = Literal["private", "people", "projects", "all"]  # private: only of a person's own server
+
+
 class BuildServerIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     limits: BuilderLimits = Field(default_factory=BuilderLimits)
-    share: Literal["all", "people", "projects"] = "all"
-    user_ids: list[int] = []
-    project_ids: list[int] = []
+    share: BuildServerShare | None = None  # None: all for the installation's, private for a person's own
+    user_ids: list[int] = Field(default=[], max_length=1000)
+    project_ids: list[int] = Field(default=[], max_length=1000)
 
 
 class BuildServerUpdate(BaseModel):
@@ -1836,9 +1839,9 @@ class BuildServerUpdate(BaseModel):
 
     name: str | None = Field(default=None, min_length=1, max_length=100)
     limits: BuilderLimits | None = None
-    share: Literal["all", "people", "projects"] | None = None
-    user_ids: list[int] | None = None
-    project_ids: list[int] | None = None
+    share: BuildServerShare | None = None
+    user_ids: list[int] | None = Field(default=None, max_length=1000)
+    project_ids: list[int] | None = Field(default=None, max_length=1000)
     enabled: bool | None = None
 
 
@@ -1848,6 +1851,9 @@ BuildServerState = Literal["connected", "away", "draining", "testing", "paused"]
 class BuildServerOut(BaseModel):
     id: int
     name: str
+    owner_id: int | None = None  # None: the installation's; else a person's own
+    owner_name: str = ""
+    mine: bool = False
     state: BuildServerState
     state_detail: str = ""
     enabled: bool
@@ -1882,16 +1888,21 @@ class BuildSettingsIn(BaseModel):
     image: str = Field(default="", max_length=300, pattern=r"^\S*$")  # empty: PlainBoard's own
     arm: bool = False  # builds may also run on ARM servers
     secrets: list[str] = Field(default=[], max_length=100)  # names of the project's secrets its builds get
+    chosen_servers: list[int] | None = Field(default=None, max_length=1000)  # other people's servers it may use; None: as they are
 
 
 class BuildServerName(BaseModel):
     id: int
     name: str
     state: BuildServerState
+    owner_name: str = ""
+    foreign: bool = False  # another person's: used only if ``chosen``
+    chosen: bool = False
 
 
 class BuildSettingsOut(BuildSettingsIn):
-    servers: list[BuildServerName] = []  # those it may use
+    chosen_servers: list[int] = []
+    servers: list[BuildServerName] = []  # those shared with it
     servers_reason: str = ""  # why none of them is usable; empty: fine
 
 

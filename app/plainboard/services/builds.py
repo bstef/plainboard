@@ -1,9 +1,15 @@
 """Build servers (#299): machines that only build, who may use them, and which build runs next and where.
 
 A server's builder connects out with a token of its own (orchestration/build_servers.py); check runs of the
-projects that switched it on run there (orchestration/builds.py). Two rights are needed, both looked at again
-when a build is handed out: the server's (``BuildServer.share``: all projects, those the named people own, or
-named projects) and the project's switch (``Project.build_settings``, off by default).
+projects that switched it on run there (orchestration/builds.py). The rights are looked at again when a build is
+handed out: the server's (``BuildServer.share``: all projects, those the named people own, or named projects) and
+the project's switch (``Project.build_settings``, off by default).
+
+A server is the installation's (admins manage it) or a person's own (``BuildServer.owner_id``: they and admins do).
+On a person's own their projects always may build. Any other project's code and released secrets would go to that
+person's machine, so besides the sharing its owner has to choose the server (``chosen_servers`` in its settings).
+Such a choice never outlives what it was made for: ``settle`` drops it once the server is no longer shared with the
+project, and it goes when the project gets another owner. Sharing again needs a new choice.
 
 ``choose`` decides alone, without the database or a clock of its own: from what waits, what runs, what the
 servers have free and how long each project built lately. It never looks at a number of builds, only at
@@ -24,14 +30,17 @@ from plainboard_protocol.builds import BuilderLimits
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import ACTIVE_BUILDS, Agent, Build, BuildServer, BuildStatus, Project, Repository, Task, User, utcnow
+from ..models import ACTIVE_BUILDS, Agent, Build, BuildServer, BuildStatus, Project, ProjectRole, Repository, Task, User, utcnow
 from ..schemas import BuildOut, BuildServerCreated, BuildServerIn, BuildServerName, BuildServerOut, BuildServerUpdate, BuildSettingsIn, BuildSettingsOut
 from . import permissions
 from . import runners as runner_service
+from . import users as user_service
 from .errors import NotFound, ServiceError
+from .ownership import require_holder
 
 TOKEN_PREFIX = "pbb_"  # never a runner's (pbr_): neither token opens the other's socket
 ARM = ("aarch64", "arm64")
+MAX_OWN = 10  # servers of one person
 # What a build is expected to need until the same command ran in the same repository.
 DEFAULT_MEMORY_MB, DEFAULT_CPUS = 4096, 2.0
 MIN_MEMORY_MB = 512
@@ -63,8 +72,27 @@ def enabled(project: Project) -> bool:
     return bool((project.build_settings or {}).get("enabled"))
 
 
+def foreign(server: BuildServer, project: Project) -> bool:
+    """Another person's machine: neither the installation's nor the project's owner's."""
+    return server.owner_id is not None and server.owner_id != project.owner_id
+
+
+def chosen(project: Project) -> list[int]:
+    return (project.build_settings or {}).get("chosen_servers") or []
+
+
 def may_use(server: BuildServer, project: Project) -> bool:
-    """Whether the server is shared with the project. ``people``: the projects those people own."""
+    return offered(server, project) and (not foreign(server, project) or server.id in chosen(project))
+
+
+def offered(server: BuildServer, project: Project) -> bool:
+    """Whether the server is shared with the project. ``people``: the projects those people own. A person's own is
+    always there for their projects, and for no others once an admin switched the person off."""
+    if server.owner is not None:
+        if not foreign(server, project):
+            return True
+        if not server.owner.enabled:
+            return False
     if server.share == "people":
         return project.owner_id is not None and project.owner_id in (server.user_ids or [])
     if server.share == "projects":
@@ -103,29 +131,50 @@ def cpus_of(server: BuildServer) -> float:
 
 async def settings_out(session: AsyncSession, hub, project: Project) -> BuildSettingsOut:
     """``hub``: the app's ``BuildServers``."""
-    servers = [s for s in await _all(session) if may_use(s, project)]
-    states = {s.id: hub.state(s)[0] for s in servers}
+    shown = [s for s in await _all(session) if offered(s, project)]
+    servers = [s for s in shown if may_use(s, project)]
+    states = {s.id: hub.state(s)[0] for s in shown}
     reason = ""
     if not hub.runner_ready(project.id):
         reason = "The runner of this project is not connected or too old for builds on build servers. Its checks run on it as before."
+    elif not shown:
+        reason = "No build server is shared with this project. Its owner can add one of their own, or an admin shares one."
     elif not servers:
-        reason = "No build server is shared with this project. An admin adds and shares them."
+        reason = "Only other people's build servers are shared with this project. Its owner has to choose one first."
     elif not (fitting := [s for s in servers if arch_ok(project, s)]):
         reason = "Only ARM servers are shared with this project, and it does not allow them."
     elif all(broken(project, s) for s in fitting):
         reason = "The image or setup script of this project fails on the build servers. They are used again once one of them changes."
     elif all(states[s.id] != "connected" for s in fitting):
         reason = "None of its build servers is ready right now."
-    return BuildSettingsOut(**settings_of(project).model_dump(), servers=[BuildServerName(id=s.id, name=s.name, state=states[s.id]) for s in servers], servers_reason=reason)
+    names = [
+        BuildServerName(id=s.id, name=s.name, state=states[s.id], owner_name=s.owner.name if s.owner else "", foreign=foreign(s, project), chosen=foreign(s, project) and s.id in chosen(project))
+        for s in shown
+    ]  # fmt: skip
+    return BuildSettingsOut(**settings_of(project).model_dump(exclude={"chosen_servers"}), chosen_servers=[s.id for s in names if s.chosen], servers=names, servers_reason=reason)
 
 
-async def save_settings(session: AsyncSession, project: Project, data: BuildSettingsIn) -> None:
+async def _choose(session: AsyncSession, project: Project, ids: list[int], user: User | None) -> list[int]:
+    """Other people's servers the project may use from now on. A further one is its owner's call (or an admin's):
+    whoever only has the role could hand its code and secrets to a machine of their own."""
+    before = chosen(project)
+    shown = {s.id: s for s in await _all(session) if offered(s, project)}
+    if unknown := [i for i in ids if i not in shown and i not in before]:
+        raise ServiceError(f"Build server {unknown[0]} is not shared with this project.")
+    ids = [i for i in dict.fromkeys(ids) if i in shown and foreign(shown[i], project)]
+    if set(ids) - set(before):
+        require_holder(project, user, "let it build on another person's build server")
+    return ids
+
+
+async def save_settings(session: AsyncSession, project: Project, data: BuildSettingsIn, user: User | None) -> None:
     names = list(dict.fromkeys(data.secrets))
     known = {s.name for s in await permissions.secrets(session, project)}
     stored = set(settings_of(project).secrets)  # one deleted since is dropped without a word, only new ones are refused
     if unknown := [n for n in names if n not in known and n not in stored]:
         raise ServiceError(f"This project has no secret named {unknown[0]}.")
-    project.build_settings = data.model_copy(update={"secrets": [n for n in names if n in known]}).model_dump()
+    ids = chosen(project) if data.chosen_servers is None else await _choose(session, project, data.chosen_servers, user)
+    project.build_settings = data.model_copy(update={"secrets": [n for n in names if n in known], "chosen_servers": ids}).model_dump()
     await session.commit()
 
 
@@ -141,6 +190,18 @@ async def get(session: AsyncSession, server_id: int) -> BuildServer:
     if server is None:
         raise NotFound("Build server not found")
     return server
+
+
+async def managed(session: AsyncSession, server_id: int, user: User | None) -> BuildServer:
+    """The server, if ``user`` may change it: its owner or an admin. For anyone else it does not exist."""
+    server = await get(session, server_id)
+    if user is None or not (user.is_admin or server.owner_id == user.id):
+        raise NotFound("Build server not found")
+    return server
+
+
+async def owned(session: AsyncSession, user_id: int) -> list[int]:
+    return list(await session.scalars(select(BuildServer.id).where(BuildServer.owner_id == user_id)))
 
 
 async def authenticate(session: AsyncSession, token: str) -> BuildServer | None:
@@ -161,11 +222,40 @@ async def _shared_with(session: AsyncSession, table: type, ids: list[int], store
     return [i for i in ids if i in known]
 
 
-async def create(session: AsyncSession, data: BuildServerIn) -> tuple[BuildServer, str]:
+async def _people(session: AsyncSession, owner: User | None, ids: list[int], stored: Iterable[int] = ()) -> list[int]:
+    return [i for i in await _shared_with(session, User, ids, stored) if owner is None or i != owner.id]
+
+
+async def _works_in(session: AsyncSession, user: User) -> set[int]:
+    """The projects somebody can share a server with by name: those they work in (a viewer does not), an admin all."""
+    return {i for i, role in (await user_service.roles(session, user)).items() if role != ProjectRole.VIEWER}
+
+
+async def _projects(session: AsyncSession, owner: User | None, ids: list[int], stored: Iterable[int] = ()) -> list[int]:
+    known = await _shared_with(session, Project, ids, stored)
+    if owner is None:
+        return known
+    mine = await _works_in(session, owner)
+    if unknown := [i for i in known if i not in mine and i not in stored]:
+        raise NotFound(f"Not found: {unknown[0]}")
+    return [i for i in known if i in mine]
+
+
+def _share(owner: User | None, share: str | None) -> str:
+    if share == "private" and owner is None:
+        raise ServiceError("A build server of the installation belongs to nobody: share it with projects, people or all.")
+    return share or ("all" if owner is None else "private")
+
+
+async def create(session: AsyncSession, data: BuildServerIn, user: User | None) -> tuple[BuildServer, str]:
+    """An admin's is the installation's, anyone else's their own."""
+    owner = await session.get(User, user.id) if user is not None and not user.is_admin else None
+    if owner is not None and len(await owned(session, owner.id)) >= MAX_OWN:
+        raise ServiceError(f"You have {MAX_OWN} build servers, as many as one person may have. Remove one first.")
     token = _new_token()
     server = BuildServer(
-        name=data.name.strip(), token_hash=runner_service._hash(token), share=data.share, limits=data.limits.model_dump(), machine={}, broken={}, forget=[],
-        user_ids=await _shared_with(session, User, data.user_ids), project_ids=await _shared_with(session, Project, data.project_ids),
+        name=data.name.strip(), token_hash=runner_service._hash(token), owner=owner, share=_share(owner, data.share), limits=data.limits.model_dump(), machine={}, broken={}, forget=[],
+        user_ids=await _people(session, owner, data.user_ids), project_ids=await _projects(session, owner, data.project_ids),
     )  # fmt: skip
     session.add(server)
     await session.commit()
@@ -178,15 +268,16 @@ async def change(session: AsyncSession, server: BuildServer, data: BuildServerUp
     if data.limits is not None:
         server.limits = data.limits.model_dump()
     if data.share is not None:
-        server.share = data.share
+        server.share = _share(server.owner, data.share)
     if data.user_ids is not None:
-        server.user_ids = await _shared_with(session, User, data.user_ids, server.user_ids or [])
+        server.user_ids = await _people(session, server.owner, data.user_ids, server.user_ids or [])
     if data.project_ids is not None:
-        server.project_ids = await _shared_with(session, Project, data.project_ids, server.project_ids or [])
+        server.project_ids = await _projects(session, server.owner, data.project_ids, server.project_ids or [])
     if data.enabled is not None:
         server.enabled = data.enabled
         if data.enabled:
             server.paused_until, server.paused_reason, server.pauses = None, "", 0
+    await settle(session)
     await session.commit()
     return server
 
@@ -200,8 +291,39 @@ async def new_secret(session: AsyncSession, server: BuildServer) -> str:
 
 async def remove(session: AsyncSession, server: BuildServer) -> None:
     """What waits or runs there goes elsewhere: the queue finds its builds without a server."""
-    await session.delete(server)
+    await _drop(session, server)
+    await settle(session)
     await session.commit()
+
+
+async def _drop(session: AsyncSession, server: BuildServer) -> None:
+    """Not committed. No build names it any longer either: another server may get its id."""
+    for build in await session.scalars(select(Build).where(Build.status.in_(ACTIVE_BUILDS))):
+        if server.id in (build.given or []):
+            build.given = [i for i in build.given if i != server.id]
+    await session.delete(server)
+    await session.flush()
+
+
+async def settle(session: AsyncSession) -> None:
+    """After who may use what changed (sharing, members, owners, people): a person's own server names only projects
+    they still work in, and a project keeps no choice of a server that is no longer shared with it. Not committed."""
+    servers = {s.id: s for s in await _all(session)}
+    for server in servers.values():
+        if server.owner is not None and server.project_ids:
+            mine = await _works_in(session, server.owner)
+            if len(keep := [i for i in server.project_ids if i in mine]) < len(server.project_ids):
+                server.project_ids = keep
+    for project in await session.scalars(select(Project).where(Project.build_settings.is_not(None))):
+        keep = [i for i in chosen(project) if i in servers and foreign(servers[i], project) and offered(servers[i], project)]
+        if keep != chosen(project):
+            project.build_settings = {**project.build_settings, "chosen_servers": keep}
+
+
+def owner_changes(project: Project) -> None:
+    """What the one before let it build on is not the new owner's choice. Not committed."""
+    if chosen(project):
+        project.build_settings = {**project.build_settings, "chosen_servers": []}
 
 
 def compose(url: str, token: str) -> str:
@@ -222,25 +344,26 @@ def compose(url: str, token: str) -> str:
     )
 
 
-async def listing(session: AsyncSession, hub) -> list[BuildServerOut]:
-    servers = await _all(session)
+async def listing(session: AsyncSession, hub, user: User | None) -> list[BuildServerOut]:
+    """An admin (or a read key: ``user`` None) sees all, anyone else their own."""
+    servers = [s for s in await _all(session) if user is None or user.is_admin or s.owner_id == user.id]
     if not servers:
         return []
     running = dict((await session.execute(select(Build.server_id, func.count(Build.id)).where(Build.server_id.is_not(None), Build.status.in_(ACTIVE_BUILDS)).group_by(Build.server_id))).all())
     queued = dict((await session.execute(select(Build.project_id, func.count(Build.id)).where(Build.status == BuildStatus.QUEUED).group_by(Build.project_id))).all())
     projects = list(await session.scalars(select(Project).where(Project.id.in_(queued)))) if queued else []
     return [
-        _out(s, hub, running.get(s.id, 0), sum(queued[p.id] for p in projects if enabled(p) and may_use(s, p) and arch_ok(p, s)))
+        _out(s, hub, user, running.get(s.id, 0), sum(queued[p.id] for p in projects if enabled(p) and may_use(s, p) and arch_ok(p, s)))
         for s in servers
     ]
 
 
-def _out(server: BuildServer, hub, running: int, waiting: int) -> BuildServerOut:
+def _out(server: BuildServer, hub, user: User | None, running: int, waiting: int) -> BuildServerOut:
     state, detail = hub.state(server)
     connected = hub.connected(server.id)
     machine = server.machine or {}
     return BuildServerOut(
-        id=server.id, name=server.name, state=state, state_detail=detail, enabled=server.enabled, connected=connected,
+        id=server.id, name=server.name, owner_id=server.owner_id, owner_name=server.owner.name if server.owner else "", mine=user is not None and server.owner_id == user.id, state=state, state_detail=detail, enabled=server.enabled, connected=connected,
         last_seen_at=utcnow() if connected else server.last_seen_at, version=runner_service.short(server.version), arch=machine.get("arch", ""),
         cpus=machine.get("cpus", 0), memory_mb=machine.get("memory_mb", 0), disk_total_gb=machine.get("disk_total_gb", 0),
         disk_used_gb=machine.get("disk_used_gb", 0), disk_free_gb=machine.get("disk_free_gb", 0), limits=BuilderLimits.model_validate(server.limits or {}),
@@ -248,12 +371,12 @@ def _out(server: BuildServer, hub, running: int, waiting: int) -> BuildServerOut
     )  # fmt: skip
 
 
-async def out(session: AsyncSession, hub, server_id: int) -> BuildServerOut:
-    return next(s for s in await listing(session, hub) if s.id == server_id)
+async def out(session: AsyncSession, hub, server_id: int, user: User | None) -> BuildServerOut:
+    return next(s for s in await listing(session, hub, user) if s.id == server_id)
 
 
-async def created(session: AsyncSession, hub, server: BuildServer, token: str, url: str) -> BuildServerCreated:
-    return BuildServerCreated(server=await out(session, hub, server.id), token=token, compose=compose(url, token))
+async def created(session: AsyncSession, hub, server: BuildServer, token: str, url: str, user: User | None) -> BuildServerCreated:
+    return BuildServerCreated(server=await out(session, hub, server.id, user), token=token, compose=compose(url, token))
 
 
 # --- what goes, goes everywhere ---------------------------------------------------------------
@@ -269,10 +392,16 @@ async def project_goes(session: AsyncSession, project_id: int) -> None:
 
 
 async def user_goes(session: AsyncSession, user_id: int) -> None:
-    """A person is deleted: no server is shared with them any longer. Not committed."""
+    """A person is deleted: so are their own servers, no other is shared with them any longer, and what they let
+    their projects build on ends. Not committed."""
     for server in await _all(session):
-        if user_id in (server.user_ids or []):
+        if server.owner_id == user_id:
+            await _drop(session, server)
+        elif user_id in (server.user_ids or []):
             server.user_ids = [i for i in server.user_ids if i != user_id]
+    for project in await session.scalars(select(Project).where(Project.owner_id == user_id)):
+        owner_changes(project)
+    await settle(session)
 
 
 # --- builds ---------------------------------------------------------------------------------

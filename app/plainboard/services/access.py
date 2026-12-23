@@ -129,7 +129,9 @@ RULES: tuple[Rule, ...] = (
     Rule("/api/database", Need.ADMIN),  # the move to PostgreSQL restarts the installation
     Rule("/api/runners", Need.ADMIN),  # external runners: their tokens and machines
     Rule("/api/runners/choices", Need.USER),  # names only: where the user's new project may start
-    Rule("/api/build-servers", Need.ADMIN),  # build servers (#299): their tokens, machines and who may use them
+    # Build servers (#299, #307): everyone adds their own; the list holds the user's own, an admin's all, and who
+    # may change one is its owner or an admin (builds.managed).
+    Rule("/api/build-servers", Need.USER),
     Rule("/api/usage", Need.ADMIN),  # disk and memory of the whole installation
     Rule("/api/usage/tokens", Need.USER),  # tokens per project: the list holds the user's own projects only
     Rule("/api/search", Need.ADMIN),  # semantic search across all projects: how much is indexed
