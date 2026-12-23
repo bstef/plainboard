@@ -49,6 +49,22 @@ def unreachable(exc: BaseException) -> str:
     return f"Runner unreachable: {type(exc).__name__}: {text}" if text else f"Runner unreachable: {type(exc).__name__}"
 
 
+async def stage_update(client: httpx.AsyncClient, data: bytes, sha256: str, commit: str, timeout: float = 90) -> None:
+    """The self-update of a runner or a builder: both take it the same way (the runner's selfupdate.py)."""
+    try:
+        resp = await client.post("/update", content=data, headers={"x-plainboard-sha256": sha256, "x-plainboard-commit": commit}, timeout=timeout)
+    except httpx.HTTPError as exc:
+        raise RunnerError(unreachable(exc)) from exc
+    if resp.status_code in (404, 405):
+        raise UpdateRefused("its image is from before runners could update themselves")
+    if resp.status_code >= 400:
+        try:
+            detail = str(resp.json().get("detail"))
+        except (ValueError, AttributeError):
+            detail = resp.text
+        raise (UpdateRefused if resp.status_code == 409 else RunnerError)(detail[:300])
+
+
 class RunnerClient:
     def __init__(self, base_url: str, transport: httpx.AsyncBaseTransport | None = None):
         """``transport``: an external runner's tunnel (orchestration/tunnel.py) instead of the network."""
@@ -109,18 +125,7 @@ class RunnerClient:
     async def stage_update(self, data: bytes, sha256: str, commit: str, timeout: float = 90) -> None:
         """An external runner's self-update (services/runner_update.py): it checks and unpacks the code.
         UpdateRefused: it can't take it; RunnerError: it did not arrive whole or the line broke."""
-        try:
-            resp = await self._client.post("/update", content=data, headers={"x-plainboard-sha256": sha256, "x-plainboard-commit": commit}, timeout=timeout)
-        except httpx.HTTPError as exc:
-            raise RunnerError(unreachable(exc)) from exc
-        if resp.status_code in (404, 405):
-            raise UpdateRefused("its image is from before runners could update themselves")
-        if resp.status_code >= 400:
-            try:
-                detail = str(resp.json().get("detail"))
-            except (ValueError, AttributeError):
-                detail = resp.text
-            raise (UpdateRefused if resp.status_code == 409 else RunnerError)(detail[:300])
+        await stage_update(self._client, data, sha256, commit, timeout)
 
     async def restart_update(self, commit: str) -> None:
         """The staged update starts: the runner restarts."""

@@ -221,6 +221,9 @@ class RunManager:
         self._sm = sessionmaker
         self.runner = runner  # the built-in runner: what is the installation's, not a project's
         self.runners = Runners(runner)  # each project's runner (orchestration/runners.py)
+        from .builds import Builds
+
+        self.builds = Builds(self)  # check runs on build servers (#299), for the projects that switched them on
         self.gate = cleanup_service.Gate(self._working)  # starts wait while PlainBoard deletes in their folder (#246)
         self.updates = RunnerUpdates(self)  # external runners update themselves when free
         self.runners.on_connect = lambda _runner_id: self._wake.set()

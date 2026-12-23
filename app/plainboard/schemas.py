@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from plainboard_protocol import LimitWindow
+from plainboard_protocol.builds import BuilderLimits
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, PlainSerializer, model_validator
 
 from .models import ProjectRole
@@ -1817,6 +1818,99 @@ class RunnerCreated(BaseModel):
     token: str
     command: str  # docker run ...
     compose: str  # the same as a docker-compose.yml
+
+
+# --- build servers (#299) -------------------------------------------------------------------
+
+
+class BuildServerIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    limits: BuilderLimits = Field(default_factory=BuilderLimits)
+    share: Literal["all", "people", "projects"] = "all"
+    user_ids: list[int] = []
+    project_ids: list[int] = []
+
+
+class BuildServerUpdate(BaseModel):
+    """Only what is given changes. ``enabled`` true also ends a pause."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    limits: BuilderLimits | None = None
+    share: Literal["all", "people", "projects"] | None = None
+    user_ids: list[int] | None = None
+    project_ids: list[int] | None = None
+    enabled: bool | None = None
+
+
+BuildServerState = Literal["connected", "away", "draining", "testing", "paused"]
+
+
+class BuildServerOut(BaseModel):
+    id: int
+    name: str
+    state: BuildServerState
+    state_detail: str = ""
+    enabled: bool
+    connected: bool
+    last_seen_at: UTCDateTime | None = None
+    version: str = ""  # short
+    arch: str = ""
+    cpus: int = 0
+    memory_mb: int = 0
+    disk_total_gb: float = 0
+    disk_used_gb: float = 0  # everything PlainBoard caused there
+    disk_free_gb: float = 0
+    limits: BuilderLimits
+    share: str
+    user_ids: list[int]
+    project_ids: list[int]
+    running: int = 0
+    waiting: int = 0  # builds that may run there and wait
+
+
+class BuildServerCreated(BaseModel):
+    """Shown once: the token is stored only as a hash."""
+
+    server: BuildServerOut
+    token: str
+    compose: str
+
+
+class BuildSettingsIn(BaseModel):
+    enabled: bool = False
+    fallback: Literal["runner", "wait"] = "runner"  # no build server usable: the project's runner, or wait for one
+    image: str = Field(default="", max_length=300, pattern=r"^\S*$")  # empty: PlainBoard's own
+    arm: bool = False  # builds may also run on ARM servers
+    secrets: list[str] = Field(default=[], max_length=100)  # names of the project's secrets its builds get
+
+
+class BuildServerName(BaseModel):
+    id: int
+    name: str
+    state: BuildServerState
+
+
+class BuildSettingsOut(BuildSettingsIn):
+    servers: list[BuildServerName] = []  # those it may use
+    servers_reason: str = ""  # why none of them is usable; empty: fine
+
+
+class BuildOut(BaseModel):
+    id: int
+    kind: str  # repair | check | promotion | quick_check
+    status: str  # queued | preparing | running | done
+    end: str | None = None  # exited | stopped | lost | disk | memory | environment
+    exit_code: int | None = None
+    command: str
+    repository: str
+    agent: str | None = None
+    ticket_number: int | None = None
+    server: str | None = None  # None: the project's runner, or none yet
+    attempts: int = 0
+    reason: str = ""  # why it waits or ran again
+    queued_at: UTCDateTime
+    started_at: UTCDateTime | None = None
+    finished_at: UTCDateTime | None = None
 
 
 class RunnerChoice(BaseModel):

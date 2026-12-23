@@ -4,9 +4,9 @@ import asyncio
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from ..events import bus
+from ..events import INSTALLATION, bus
 from ..services.access import Need
-from .deps import socket_role
+from .deps import socket_role, who_is
 
 router = APIRouter()
 
@@ -18,6 +18,8 @@ async def project_events(websocket: WebSocket, project_id: int) -> None:
         return
     await websocket.accept()
     queue = bus.subscribe(project_id)
+    if (who := await who_is(websocket)) is not None and who.is_admin:
+        bus.join(INSTALLATION, queue)
 
     async def pump() -> None:
         while True:
@@ -32,3 +34,4 @@ async def project_events(websocket: WebSocket, project_id: int) -> None:
     finally:
         sender.cancel()
         bus.unsubscribe(project_id, queue)
+        bus.unsubscribe(INSTALLATION, queue)
