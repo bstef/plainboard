@@ -241,6 +241,10 @@ async def update(
         user.session_version += 1
     for key, value in (await permissions.clean(session, limits or {}, user)).items():
         setattr(user, key, value)
+    if is_admin is False or enabled is False:
+        from . import builds as build_service  # it imports this module
+
+        await build_service.settle(session)
     await session.commit()
     return user
 

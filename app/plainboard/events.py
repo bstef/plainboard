@@ -40,3 +40,8 @@ class EventBus:
 
 INSTALLATION = 0  # the channel of what is no project's: the sockets of admins listen to it too (api/ws.py)
 bus = EventBus()
+
+
+def personal(user_id: int) -> int:
+    """The channel of what is only one person's: their sockets listen to it too (api/ws.py)."""
+    return -user_id

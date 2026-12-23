@@ -32,7 +32,7 @@ from plainboard_protocol.builds import MAX_OBJECTS, NAME, SHA, BuildCode, BuildE
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..events import INSTALLATION, bus
+from ..events import INSTALLATION, bus, personal
 from ..models import ACTIVE_BUILDS, Agent, Build, BuildServer, BuildStatus, Job, JobStatus, Project, Promotion, PromotionStatus, Repository, Train, TrainStatus, utcnow
 from ..services import agents as agent_service
 from ..services import builds as build_service
@@ -43,6 +43,7 @@ from ..services import version as version_service
 from ..services.errors import ServiceError
 from ..services.runners import short
 from ..services.util import truncate
+from . import build_answers as answers
 from . import inbox, prompts
 from .agent_builds import AgentBuilds, sources
 from .build_servers import BuilderRefused, BuildServers
@@ -62,6 +63,12 @@ TESTING_SECONDS = 120.0  # ... and one that connected this short ago and still t
 STATUS_SECONDS, TESTING_LOOK_SECONDS = 30.0, 5.0
 AVOID_SECONDS = 600.0  # a server without room for a build, or that refused it, is not asked again before
 RETRY_SECONDS = 15.0  # the line broke while a build was handed over
+MUTE_SECONDS = 180.0  # connected, but it does not say how it is: it gets nothing new
+SILENT_SECONDS = 600.0  # ... or says nothing about its builds: they are lost
+PREPARING_SECONDS = 3 * 3600.0  # longer than fetching an image, the checkout and a setup script may take together
+OVERDUE_SECONDS = 300.0  # after a build's time limit its server should have stopped it
+LONGEST_SECONDS = 7 * 86400.0  # a build took at most, whatever its server says
+GOODBYE_SECONDS = 10.0  # for a server that is removed to stop its builds
 MACHINE_SECONDS = 300.0  # how often a server's numbers are written down, for when it is away
 KEEP = timedelta(days=30)  # builds that ended
 COPY_ROUNDS = 8  # chunks of output copied per look and build
@@ -103,6 +110,8 @@ class Builds:
         self._later: dict[int, float] = {}  # build -> not handed out before (monotonic)
         self._no_update: dict[int, tuple[str, float]] = {}  # server -> the version it did not take, not before (monotonic)
         self._restarted: dict[int, float] = {}  # server -> when it was told to restart for its update (monotonic)
+        self._mute: dict[int, float] = {}  # server -> since when it does not answer how it is (monotonic)
+        self._silent: dict[int, float] = {}  # server -> since when it is asked about its builds without an answer (monotonic)
         self._cleaned = time.monotonic()
 
     # ------------------------------------------------------------------ lifecycle
@@ -142,9 +151,11 @@ class Builds:
     def wake(self) -> None:
         self._wake.set()
 
-    def changed(self) -> None:
-        """Something about the servers or who may use them changed."""
+    def changed(self, owner_id: int | None = None) -> None:
+        """Something about the servers or who may use them changed. ``owner_id``: whose server it is."""
         bus.publish(INSTALLATION, "build_servers.updated")
+        if owner_id is not None:
+            bus.publish(personal(owner_id), "build_servers.updated")
         self.wake()
 
     async def _loop(self) -> None:
@@ -175,7 +186,7 @@ class Builds:
                 self._cleaned = time.monotonic()
                 await s.execute(delete(Build).where(Build.status == BuildStatus.DONE, Build.finished_at < utcnow() - KEEP))
                 await s.commit()
-            rows = (await s.execute(select(Build.status, Build.server_id, Build.on_runner, Build.project_id, Build.kind).where(Build.status.in_(ACTIVE_BUILDS)))).all()
+            rows = (await s.execute(select(Build.id, Build.status, Build.server_id, Build.on_runner, Build.project_id, Build.kind).where(Build.status.in_(ACTIVE_BUILDS)))).all()
             self._agent_waits = any(r.kind == build_service.AGENT for r in rows)
             if self._agent_waits:
                 await self.agents.sweep(s)
@@ -184,8 +195,10 @@ class Builds:
         for server_id in used | self._new:
             if self.servers.connected(server_id):
                 self._begin(("builds", server_id), lambda i=server_id: self._compare(i))
-            elif server_id in used and self.servers.away_for(server_id) >= AWAY_SECONDS:
+            if server_id in used and (self.servers.away_for(server_id) >= AWAY_SECONDS or self._is_silent(server_id)):
                 self._begin(("lost", server_id), lambda i=server_id: self._all_lost(i))
+        for build_id in [r.id for r in given if r.server_id is None and not r.on_runner and r.id not in self._giving]:
+            self._begin(("orphan", build_id), lambda i=build_id: self._orphan(i))  # its server was removed just as it went there
         for project_id in {r.project_id for r in given if r.on_runner}:
             self._begin(("runner", project_id), lambda i=project_id: self._follow_here(i))
         if wait:
@@ -212,15 +225,19 @@ class Builds:
     # ------------------------------------------------------------------ servers
 
     async def connected(self, server_id: int, tunnel: Tunnel, hello: dict) -> None:
+        hello = answers.hello(hello)
+        tunnel.unread_most = answers.UNREAD
         self.servers.attach(server_id, tunnel, hello)
+        self._mute.pop(server_id, None)
+        self._silent.pop(server_id, None)
         self._new.add(server_id)
         self._fresh.add(server_id)
         self._asked.pop(server_id, None)
         self._written.pop(server_id, None)
-        version = str(hello.get("version") or "")[:64]
+        version, owner_id = hello["version"], None
         async with self._runs._sm() as s:
             if (server := await s.get(BuildServer, server_id)) is not None:
-                server.version, server.last_seen_at = version, utcnow()
+                server.version, server.last_seen_at, owner_id = version, utcnow(), server.owner_id
                 await s.commit()
         failed = (hello.get("update") or {}).get("failed") or {}
         own = version_service.running_commit()
@@ -229,18 +246,19 @@ class Builds:
         elif short(version) == short(own):
             self.servers.update_problem.pop(server_id, None)
         log.info("Build server %s connected (version %s)", server_id, version or "?")
-        self.changed()
+        self.changed(owner_id)
 
     async def gone(self, server_id: int, tunnel: Tunnel) -> None:
         if not self.servers.detach(server_id, tunnel):
             return
+        owner_id = None
         async with self._runs._sm() as s:
             if (server := await s.get(BuildServer, server_id)) is not None:
-                server.last_seen_at = utcnow()
+                server.last_seen_at, owner_id = utcnow(), server.owner_id
                 if self.servers.dropped(server):
                     log.warning("Build server %s is paused: %s", server_id, server.paused_reason)
                 await s.commit()
-        self.changed()
+        self.changed(owner_id)
 
     async def send_limits(self, server: BuildServer) -> None:
         if self.servers.connected(server.id):
@@ -250,12 +268,27 @@ class Builds:
                 log.info("Limits not sent to build server %s: %s", server.id, exc)
 
     async def server_goes(self, server_id: int) -> None:
-        """An admin removes it: what it had goes back to the queue, and nothing is counted as lost."""
+        """It is removed: what it had goes back to the queue, and nothing is counted as lost."""
         async with self._runs._sm() as s:
-            for build in list(await s.scalars(select(Build).where(Build.server_id == server_id, Build.status.in_(ACTIVE_BUILDS)))):
+            builds = list(await s.scalars(select(Build).where(Build.server_id == server_id, Build.status.in_(ACTIVE_BUILDS))))
+            await s.commit()
+            for build in builds:
                 await self._end_giving(build.id)
-                await self._forget_there(server_id, build.key)
+            try:
+                await asyncio.wait_for(asyncio.gather(*(self._forget_there(server_id, b.key) for b in builds)), GOODBYE_SECONDS)
+            except TimeoutError:
+                log.info("Build server %s was removed and did not say that it stopped its builds", server_id)
+            for build in builds:
                 await self._again(s, build, "Runs again: its build server was removed.")
+
+    async def _orphan(self, build_id: int) -> None:
+        async with self._runs._sm() as s:
+            b = await s.get(Build, build_id)
+            if b is not None and b.status in (BuildStatus.PREPARING, BuildStatus.RUNNING) and b.server_id is None and not b.on_runner and build_id not in self._giving:
+                await self._again(s, b, "Runs again: its build server was removed.")
+
+    def _is_silent(self, server_id: int) -> bool:
+        return time.monotonic() - self._silent.get(server_id, time.monotonic()) >= SILENT_SECONDS
 
     async def _look_at(self, server_id: int) -> None:
         """Its state and numbers now and then, folders of deleted projects, and its self-update."""
@@ -265,26 +298,37 @@ class Builds:
         self._asked[server_id] = time.monotonic()
         client = self.servers.client(server_id)
         try:
-            status = await client.status()
+            try:
+                status = await client.status()
+            except RunnerError:
+                if time.monotonic() - self._mute.setdefault(server_id, time.monotonic()) >= MUTE_SECONDS:
+                    self.servers.status.pop(server_id, None)
+                raise
+            self._mute.pop(server_id, None)
             if server_id in self.servers.updating and time.monotonic() - self._restarted.get(server_id, 0) > TESTING_SECONDS:
                 self.servers.updating.discard(server_id)  # it never went away
             at, ready = self._written.get(server_id, (-1e9, not status.ready))
-            async with self._runs._sm() as s:
+            async with self._runs._sm() as s:  # no database connection waits for the server's answers
                 server = await s.get(BuildServer, server_id)
                 if server is None:
                     return
-                if server_id in self._fresh:
-                    await client.set_limits(BuilderLimits.model_validate(server.limits or {}))
-                    self._fresh.discard(server_id)
-                self.servers.status[server_id] = status
-                if ready != status.ready or time.monotonic() - at > MACHINE_SECONDS:
-                    self._written[server_id] = (time.monotonic(), status.ready)
-                    server.machine, server.last_seen_at = status.model_dump(mode="json", exclude={"warm", "ready", "problem"}), utcnow()
+                limits, goes, owner_id = BuilderLimits.model_validate(server.limits or {}), list(server.forget or []), server.owner_id
+            if server_id in self._fresh:
+                await client.set_limits(limits)
+                self._fresh.discard(server_id)
+            self.servers.status[server_id] = status
+            if ready != status.ready or time.monotonic() - at > MACHINE_SECONDS:
+                self._written[server_id] = (time.monotonic(), status.ready)
+                machine = status.model_dump(mode="json", exclude={"warm", "ready", "problem"})
+                async with self._runs._sm() as s:
+                    await s.execute(update(BuildServer).where(BuildServer.id == server_id).values(machine=machine, last_seen_at=utcnow()))
                     await s.commit()
-                    self.changed()
-                for project_id in list(server.forget or []):
-                    await client.forget_project(project_id)
-                    await s.refresh(server)
+                self.changed(owner_id)
+            for project_id in goes:
+                await client.forget_project(project_id)
+                async with self._runs._sm() as s:
+                    if (server := await s.get(BuildServer, server_id)) is None:
+                        return
                     server.forget = [i for i in server.forget or [] if i != project_id]
                     await s.commit()
             self._new.add(server_id)  # what it runs for a repository or project that is gone since
@@ -317,7 +361,8 @@ class Builds:
         except RunnerError as exc:
             if isinstance(exc, UpdateRefused):
                 self._not_updated(server_id, own, str(exc))
-                self.changed()
+                async with self._runs._sm() as s:
+                    self.changed(await s.scalar(select(BuildServer.owner_id).where(BuildServer.id == server_id)))
             else:
                 self._no_update[server_id] = (own, time.monotonic() + AVOID_SECONDS)
             return
@@ -430,6 +475,7 @@ class Builds:
                 async with lock:
                     given = await self._set(
                         s, b, Build.status == BuildStatus.QUEUED, status=BuildStatus.PREPARING, attempts=b.attempts + 1, server_id=server_id, on_runner=server_id is None,
+                        given=b.given if server_id is None else list(dict.fromkeys([*(b.given or []), server_id])),
                         server_name=servers[server_id].name if server_id is not None else "", reason=self._kept(b),
                     )  # fmt: skip
                     if given:
@@ -548,6 +594,9 @@ class Builds:
                     return
             for source, place in zip(spec.sources, places, strict=True):
                 await self._send_code(client, spec, source, place)
+            if not await self._still_may(build_id, server_id):  # sending it can take long, and only now its secrets go there
+                await self._not_given(build_id, None)
+                return
             started = True
             try:
                 await client.start(spec)
@@ -569,8 +618,14 @@ class Builds:
         except RunnerError as exc:
             log.info("Build %s: the line broke while it was handed over: %s", build_id, exc)
             if not started or isinstance(exc, RunnerUnavailable):
-                await self._not_given(build_id, None)
+                await self._not_given(build_id, server_id if self.servers.connected(server_id) else None)  # connected: it does not take it, others may
             # else it may run there: the next look at that server tells (_follow)
+
+    async def _still_may(self, build_id: int, server_id: int) -> bool:
+        async with self._runs._sm() as s:
+            b, server = await s.get(Build, build_id), await s.get(BuildServer, server_id)
+            project = await s.get(Project, b.project_id) if b else None
+            return server is not None and project is not None and build_service.enabled(project) and build_service.may_use(server, project)
 
     @staticmethod
     def _place(place: dict[str, Any]) -> dict[str, Any]:
@@ -652,14 +707,16 @@ class Builds:
             for build_id in list(await s.scalars(select(Build.id).where(Build.server_id == server_id, Build.status.in_(ACTIVE_BUILDS)))):
                 async with self._lock(build_id):
                     b = await s.get(Build, build_id, populate_existing=True)
-                    if b is not None and b.server_id == server_id and b.status in ACTIVE_BUILDS and b.id not in self._giving and not self.servers.connected(server_id):
+                    if b is not None and b.server_id == server_id and b.status in ACTIVE_BUILDS and b.id not in self._giving and (not self.servers.connected(server_id) or self._is_silent(server_id)):
                         await self._fault(s, b, "lost")
 
     async def _compare(self, server_id: int) -> None:
-        """What the server knows against the rows."""
+        """What the server knows against the rows. Of a build that was never given to it nothing counts."""
         client = self.servers.client(server_id)
         asked = time.monotonic()
+        self._silent.setdefault(server_id, asked)
         known: dict[str, BuildState] = await client.known()
+        self._silent.pop(server_id, None)
         self._new.discard(server_id)
         async with self._runs._sm() as s:
             mine = (Build.server_id == server_id) & Build.status.in_(ACTIVE_BUILDS)
@@ -687,20 +744,33 @@ class Builds:
             else:
                 await self._fault(s, b, "lost")
         elif b.status == BuildStatus.DONE:
+            await s.commit()
             await self._forget_there(server_id, b.key)
+        elif b.server_id == server_id and self._overdue(b, state):
+            await self._fault(s, b, "lost", state)
         elif b.server_id == server_id or await self._take_back(s, b, server_id, state):
             await self._went_on(s, b, client, state)
         else:
+            await s.commit()
             await self._forget_there(server_id, b.key)
+
+    def _overdue(self, b: Build, state: BuildState) -> bool:
+        """The server says it goes on, long after it had to be over."""
+        if state.end is not None:
+            return False
+        if b.status == BuildStatus.PREPARING:
+            return time.monotonic() - self._given.setdefault(b.id, time.monotonic()) > PREPARING_SECONDS
+        return bool(b.seconds and b.started_at) and (utcnow() - b.started_at).total_seconds() > b.seconds + OVERDUE_SECONDS
 
     async def _take_back(self, s: AsyncSession, b: Build, server_id: int, state: BuildState) -> bool:
         """A server taken for lost is back and still has the build. Nobody has it yet, or this one is done first: its
         result counts, and the other one stops. Else it is told to stop."""
-        if b.on_runner or not (b.status == BuildStatus.QUEUED and state.end in (None, "exited") or state.end == "exited"):
+        if b.on_runner or server_id not in (b.given or []) or not (b.status == BuildStatus.QUEUED and state.end in (None, "exited") or state.end == "exited"):
             return False
-        server = await s.get(BuildServer, server_id)
-        if server is None:
+        server, project = await s.get(BuildServer, server_id), await s.get(Project, b.project_id)
+        if server is None or project is None or not build_service.may_use(server, project):
             return False
+        await s.commit()
         if b.server_id is not None:
             await self._forget_there(b.server_id, b.key)
         self._copied.pop(b.key, None)
@@ -727,7 +797,8 @@ class Builds:
         if state.end == "exited" and not self.agents.collected(b, b.server_id, state):
             return
         if state.started_at and state.finished_at:  # by its own clock, which may differ from this one
-            b.started_at = utcnow() - timedelta(seconds=max(state.finished_at - state.started_at, 0))
+            took = min(max(state.finished_at - state.started_at, 0), LONGEST_SECONDS)
+            b.started_at = utcnow() - timedelta(seconds=took)
         b.peak_memory_mb, b.cpu_seconds, b.grew_mb = state.peak_memory_mb, state.cpu_seconds, state.disk_mb
         if state.end == "exited":
             await self._finish(s, b, "exited", state.exit_code if state.exit_code is not None else 1)
@@ -878,6 +949,7 @@ class Builds:
                 server.broken = {**(server.broken or {}), str(project.id): build_service.fingerprint(project, server)}
                 await s.commit()
                 await self._environment_fails(s, project, b, server.id, state, falls_back)
+            await s.commit()
             await self._forget_there(server.id, b.key)
         b.fails = fails
         await self._again(s, b, AGAIN.get(end, "Runs again."))
@@ -894,6 +966,7 @@ class Builds:
             output = secret_service.redactor(secret_service.env(await permissions.secrets(s, project)))(data.decode(errors="replace"))
         except RunnerError as exc:
             log.info("Output of build %s not read: %s", b.id, exc)
+        await s.refresh(project)  # the server took its time to answer, the settings may be others by now
         project.build_settings = {**(project.build_settings or {}), "told": which}
         await s.commit()
         manager = await agent_service.get_manager(s, project.id)

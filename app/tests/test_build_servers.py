@@ -3,25 +3,32 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from datetime import timedelta
 
+import httpx
 import pytest
 from conftest import idle, runs_of, wait_for
 from plainboard_protocol import JobState
-from plainboard_protocol.builds import BuilderStatus, BuildHeads, BuildState
+from plainboard_protocol.builds import BuilderStatus, BuildHeads, BuildHeadsSpec, BuildState
+from plainboard_protocol.tunnel import DATA, pack
 from sqlalchemy import select, update
 from starlette.websockets import WebSocketDisconnect
 from test_flow import assignments, chat, handed, job_tick, land_tick, make_member, team_with_branches, tool_results
+from test_users import as_admin, new_user, sign_in
 
 from plainboard.db import sessionmaker
+from plainboard.events import bus, personal
 from plainboard.models import Agent, Build, BuildServer, InboxItem, utcnow
 from plainboard.orchestration import builds as queue
+from plainboard.orchestration.build_servers import BuilderClient
 from plainboard.orchestration.builds import Builds
-from plainboard.orchestration.runner_client import RunnerUnavailable
-from plainboard.orchestration.tunnel import Tunnel
+from plainboard.orchestration.runner_client import RunnerError, RunnerUnavailable
+from plainboard.orchestration.tunnel import Tunnel, TunnelClosed
 from plainboard.services import builds as build_service
 from plainboard.services.builds import Running, Server, Waiting, choose
+
 
 def _add(client, **more) -> dict:
     resp = client.post("/api/build-servers", json={"name": "Big box", **more})
@@ -692,3 +699,234 @@ def test_neither_token_opens_the_others_socket(client, project, farm):
     with client.websocket_connect("/api/build-servers/connect", headers={"authorization": f"Bearer {builder}"}) as ws:
         ws.send_json({**hello, "role": "builder"})
         wait_for(lambda: any(s["name"] == "A" and s["state"] == "testing" for s in client.get("/api/build-servers").json()))
+
+
+# --- people's own servers (#307) -------------------------------------------------------------------
+
+
+def as_user(client, username: str) -> None:
+    sign_in(client, username, f"{username}-password")
+
+
+def servers_of(client, pid: int) -> dict[str, tuple[bool, bool]]:
+    """name -> (foreign, chosen), as the project's settings show them."""
+    return {s["name"]: (s["foreign"], s["chosen"]) for s in client.get(f"/api/projects/{pid}/builds/settings").json()["servers"]}
+
+
+def test_who_sees_and_manages_a_persons_own_server(client, project):
+    pid, users = project["id"], {name: new_user(client, name) for name in ("olga", "sam", "vera")}
+    client.put(f"/api/projects/{pid}/members/{users['olga']['id']}", json={"role": "member"})
+    client.put(f"/api/projects/{pid}/members/{users['vera']['id']}", json={"role": "viewer"})
+    other = client.post("/api/projects", json={"name": "Other"}).json()["id"]
+    _add(client, name="House")
+    as_user(client, "olga")
+    made = _add(client, name="Olga's", user_ids=[users["olga"]["id"], users["sam"]["id"]], project_ids=[pid])
+    server, sid = made["server"], made["server"]["id"]
+    assert (server["owner_id"], server["owner_name"], server["mine"], server["share"]) == (users["olga"]["id"], "Olga", True, "private")
+    assert (server["user_ids"], server["project_ids"]) == ([users["sam"]["id"]], [pid])
+    assert [s["name"] for s in client.get("/api/build-servers").json()] == ["Olga's"]
+    assert client.patch(f"/api/build-servers/{sid}", json={"project_ids": [other]}).status_code == 404  # not a project of theirs
+    assert client.patch(f"/api/build-servers/{sid}", json={"share": "people"}).json()["share"] == "people"
+    house = sid - 1
+    # Shared or not: to anyone else it is not there, and neither is the installation's.
+    for name, target in (("olga", house), ("sam", sid), ("vera", sid), ("sam", house)):
+        as_user(client, name)
+        for method, path in (("PATCH", ""), ("POST", "/token"), ("DELETE", "")):
+            assert client.request(method, f"/api/build-servers/{target}{path}", json={"share": "all"} if method == "PATCH" else None).status_code == 404
+    assert client.get("/api/build-servers").json() == []
+    as_user(client, "vera")
+    assert client.post("/api/build-servers", json={"name": "V", "project_ids": [pid]}).status_code == 404  # she only watches there
+    assert client.get(f"/api/projects/{pid}/builds/settings").status_code == 403
+    for _ in range(build_service.MAX_OWN):
+        _add(client)
+    assert client.post("/api/build-servers", json={"name": "One more"}).status_code == 400
+    as_admin(client)
+    shown = {s["name"]: s for s in client.get("/api/build-servers").json()}
+    assert shown["House"]["owner_id"] is None and not shown["Olga's"]["mine"] and shown["Olga's"]["owner_name"] == "Olga"
+    assert client.patch(f"/api/build-servers/{house}", json={"share": "private"}).status_code == 400
+    assert client.delete(f"/api/build-servers/{sid}").status_code == 204
+
+
+def test_a_foreign_server_gets_nothing_before_the_projects_owner_chose_it(client, project, farm):
+    pid = project["id"]
+    check_waits(client, farm, pid, fallback="wait")
+    olga = new_user(client, "olga")
+    client.put(f"/api/projects/{pid}/members/{olga['id']}", json={"role": "owner"})  # by role: it is still the admin's project
+    as_user(client, "olga")
+    events = client.portal.call(_listen, personal(olga["id"]))
+    sid, box = farm.add("Olga's", share="all")
+    assert not events.empty()
+    assert client.put(f"/api/projects/{pid}/builds/settings", json={"chosen_servers": [sid]}).status_code == 403  # her own machine
+    as_admin(client)
+    assert servers_of(client, pid) == {"Olga's": (True, False)}
+    farm.look(2)
+    assert not box.specs and farm.listed(pid)[0]["status"] == "queued"
+    assert "choose" in client.get(f"/api/projects/{pid}/builds/settings").json()["servers_reason"]
+    assert client.put(f"/api/projects/{pid}/builds/settings", json={"chosen_servers": [sid + 1]}).status_code == 400
+    farm.switch(pid, fallback="wait", chosen_servers=[sid])
+    farm.switch(pid, fallback="wait")  # a form that does not know the field changes nothing
+    farm.look()
+    (spec,) = box.specs
+    # No longer shared: what runs there ends, nothing new starts, and sharing it again does not bring it back.
+    as_user(client, "olga")
+    client.patch(f"/api/build-servers/{sid}", json={"share": "private"})
+    box.ends(spec.id)
+    farm.look()
+    as_admin(client)
+    assert farm.listed(pid)[0]["end"] == "exited" and servers_of(client, pid) == {}
+    client.patch(f"/api/build-servers/{sid}", json={"share": "projects", "project_ids": [pid]})
+    assert servers_of(client, pid) == {"Olga's": (True, False)}
+
+
+async def _listen(channel: int) -> asyncio.Queue:
+    return bus.subscribe(channel)
+
+
+def test_what_ends_the_use_of_a_persons_server(client, project, farm):
+    pid = project["id"]
+    check_waits(client, farm, pid, fallback="wait")
+    olga, sam = new_user(client, "olga"), new_user(client, "sam")
+    uid = olga["id"]
+    settings, member = f"/api/projects/{pid}/builds/settings", f"/api/projects/{pid}/members/{uid}"
+
+    def share() -> int:
+        as_admin(client)
+        assert client.put(member, json={"role": "member"}).status_code == 200
+        as_user(client, "olga")
+        mine = client.get("/api/build-servers").json()
+        sid = mine[0]["id"] if mine else farm.add("Olga's")[0]
+        assert client.patch(f"/api/build-servers/{sid}", json={"share": "projects", "project_ids": [pid]}).status_code == 200
+        as_admin(client)
+        farm.switch(pid, chosen_servers=[sid])
+        assert client.get(settings).json()["chosen_servers"] == [sid]
+        return sid
+
+    def ended(sid: int) -> bool:
+        return client.get(settings).json()["chosen_servers"] == [] and client.get("/api/build-servers").json()[0]["project_ids"] == []
+
+    sid = share()
+    client.put(member, json={"role": "viewer"})
+    assert ended(sid)
+    share()
+    client.delete(member)
+    assert ended(sid)
+    share()
+    client.patch(f"/api/users/{uid}", json={"enabled": False})
+    client.patch(f"/api/users/{uid}", json={"enabled": True})
+    assert servers_of(client, pid) == {"Olga's": (True, False)}
+    # The new owner did not choose what the one before did, and what is theirs now needs no choice.
+    share()
+    assert client.put(f"/api/projects/{pid}/owner/{sam['id']}").status_code == 200
+    assert servers_of(client, pid) == {"Olga's": (True, False)}
+    client.put(f"/api/projects/{pid}/owner/{uid}")
+    assert servers_of(client, pid) == {"Olga's": (False, False)}
+    # Olga goes, and her server with her: what runs there runs elsewhere.
+    admin = next(u["id"] for u in client.get("/api/users").json() if u["is_admin"])
+    assert client.put(f"/api/projects/{pid}/owner/{admin}").status_code == 200 and servers_of(client, pid) == {"Olga's": (True, False)}
+    share()
+    box = farm.boxes[sid]
+    farm.look()
+    assert len(box.specs) == 1
+    assert client.delete(f"/api/users/{uid}").status_code == 204
+    assert client.get("/api/build-servers").json() == [] and farm.listed(pid)[0]["status"] == "queued" and box.dropped
+    assert servers_of(client, pid) == {}
+
+
+def test_a_server_only_speaks_for_builds_it_was_given(client, project, farm):
+    pid = project["id"]
+    _, box = farm.add()
+    liar_id, liar = farm.add("Liar", share="projects", project_ids=[])
+    check_waits(client, farm, pid)
+    farm.look()
+    key = box.specs[0].id
+    liar.builds[key], liar.out[key] = BuildState(phase="running", started_at=1000.0), b""
+    liar.ends(key, code=0)
+    farm.look(2)
+    assert key in liar.dropped and key not in box.dropped and farm.listed(pid)[0]["status"] == "running"
+    farm.set(Build, {"status": "queued", "server_id": None})
+    liar.builds[key] = BuildState(phase="ended", end="exited", exit_code=0)
+    farm.client.portal.call(farm.builds._compare, liar_id)
+    assert farm.listed(pid)[0]["status"] == "queued"
+
+
+def test_a_server_that_goes_silent_or_never_ends_loses_the_build(client, project, farm):
+    pid = project["id"]
+    sid, box = farm.add()
+    check_waits(client, farm, pid)
+    farm.look(2)
+
+    async def mute() -> None:
+        raise RunnerError("it does not answer")
+
+    known, box.known = box.known, mute
+    farm.look()
+    assert farm.listed(pid)[0]["status"] == "running"
+    farm.builds._silent[sid] = time.monotonic() - queue.SILENT_SECONDS
+    client.portal.call(farm.builds._all_lost, sid)
+    assert "gone" in farm.listed(pid)[0]["reason"]
+    box.known = known
+    farm.look(2)
+    farm.set(Build, {"seconds": 60, "started_at": utcnow() - timedelta(hours=1)})
+    farm.look()
+    assert len(box.specs) == 2 and client.portal.call(_fails, pid)["runner"]  # lost twice: now the project's runner
+
+
+async def _fails(pid: int) -> dict:
+    async with sessionmaker()() as s:
+        return await s.scalar(select(Build.fails).where(Build.project_id == pid))
+
+
+def test_answers_of_a_server_are_cut_to_what_they_may_be(client):
+    said: dict[str, object] = {}
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        async def body():
+            data = said[request.url.path]
+            for _ in range(1000 if data is ... else 1):
+                yield b"x" * 65536 if data is ... else data if isinstance(data, bytes) else json.dumps(data).encode()
+
+        return httpx.Response(200, content=body(), headers=said.get("headers"))
+
+    builder = BuilderClient(httpx.MockTransport(answer))
+    call = client.portal.call
+    said["/status"] = {"ready": True, "problem": "a\x00b" * 1000, "cpus": 10**400, "memory_mb": -5, "disk_free_gb": float("nan"), "disk_total_gb": float("inf"), "warm": {"1": ["../x", "checks"]}}
+    status = call(builder.status)
+    assert (len(status.problem), "\x00" in status.problem, status.memory_mb, status.disk_free_gb, status.disk_total_gb, status.warm) == (500, False, 0, 0, 0, {1: ["checks"]})
+    assert status.cpus == 4096
+    key = "a" * 32
+    lie = {"phase": "ended", "end": "exited", "exit_code": 2**40, "output_bytes": 2**60, "started_at": 1e300, "finished_at": float("nan"), "peak_memory_mb": 2**60, "results_bytes": 2**50}
+    said["/builds"] = {"builds": {"../../projects/1": lie, key: lie}}
+    known = call(builder.known)
+    state = known[key]
+    assert list(known) == [key] and state.exit_code == 1 and state.started_at is state.finished_at is None
+    assert state.output_bytes <= 80 * 2**20 and state.peak_memory_mb < 2**31 and state.results_bytes == 0 and state.results_error
+    said["/builds/heads"] = {"have": ["--upload-pack=x", "b" * 40]}
+    assert call(builder.heads, BuildHeadsSpec(project=1, repository=1)).have == ["b" * 40]
+    for wrong in (..., b"no json", [1]):  # far too much, or nothing of the kind
+        said["/builds"] = wrong
+        with pytest.raises(RunnerError):
+            call(builder.known)
+    said[f"/builds/{key}/output"] = b"y" * 11
+    with pytest.raises(RunnerError):
+        call(builder.output, key, 0, 10)
+    said["headers"] = {"content-encoding": "gzip"}
+    with pytest.raises(RunnerError):
+        call(builder.status)
+
+
+def test_a_server_cannot_fill_the_apps_memory_with_what_nobody_reads():
+    async def nothing(_frame) -> None:
+        pass
+
+    async def run() -> None:
+        tunnel = Tunnel(nothing, 1)
+        tunnel.unread_most = 100_000
+        stream, _ = tunnel._open()
+        frame = pack(stream, DATA, b"z" * 60_000)
+        tunnel.feed(frame)
+        tunnel.taken(stream, 60_000)
+        tunnel.feed(frame)
+        with pytest.raises(TunnelClosed):
+            tunnel.feed(frame)
+
+    asyncio.run(run())

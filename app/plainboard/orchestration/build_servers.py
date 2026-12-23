@@ -9,22 +9,27 @@ that keeps dropping out is paused, longer each time (``FLAPS`` within ``FLAP_WIN
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from datetime import timedelta
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 from plainboard_protocol.builds import AGENT_FEATURE, MIRROR_FEATURE, BuilderLimits, BuilderStatus, BuildHeads, BuildHeadsSpec, BuildsKnown, BuildSpec, BuildState
 from plainboard_protocol.tunnel import CLOSE_REFUSED, CLOSE_REPLACED
+from pydantic import BaseModel
 
 from ..models import BuildServer, utcnow
 from ..services.timing import duration
+from . import build_answers as answers
 from .runner_client import RunnerError, RunnerUnavailable, UpdateRefused, stage_update, unreachable
 from .runners import Runners
 from .tunnel import Tunnel, TunnelTransport
+
+Model = TypeVar("Model", bound=BaseModel)
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +38,7 @@ PAUSE_FIRST, PAUSE_LONGEST = 10 * 60, 6 * 3600
 PAUSES_FORGOTTEN = timedelta(days=1)  # after this without a pause the next one is short again
 OUTPUT_CHUNK = 1024 * 1024
 UPLOAD = httpx.Timeout(600, connect=10)
+ANSWER_SECONDS, UPLOAD_SECONDS = 90.0, 2 * 3600.0  # for a whole answer, however it trickles
 
 
 class BuilderRefused(RunnerError):
@@ -44,45 +50,56 @@ class BuilderRefused(RunnerError):
 
 
 class BuilderClient:
-    """What the app asks of a builder. RunnerUnavailable: nothing reached it; RunnerError: the line broke."""
+    """What the app asks of a builder. RunnerUnavailable: nothing reached it; RunnerError: the line broke, or what
+    came is no answer (build_answers.py)."""
 
     def __init__(self, transport: httpx.AsyncBaseTransport):
-        self._client = httpx.AsyncClient(base_url="http://builder", timeout=httpx.Timeout(60, connect=10), transport=transport)
+        self._client = httpx.AsyncClient(base_url="http://builder", timeout=httpx.Timeout(60, connect=10), transport=answers.Bounded(transport), headers={"accept-encoding": "identity"})
 
-    async def _ask(self, method: str, path: str, **options: Any) -> httpx.Response:
+    async def _ask(self, method: str, path: str, seconds: float = ANSWER_SECONDS, **options: Any) -> httpx.Response:
         try:
-            resp = await self._client.request(method, path, **options)
+            async with asyncio.timeout(seconds):
+                resp = await self._client.request(method, path, **options)
+        except TimeoutError as exc:
+            raise RunnerError(f"The build server did not answer within {duration(seconds)}") from exc
         except httpx.ConnectError as exc:
             raise RunnerUnavailable(unreachable(exc)) from exc
         except httpx.HTTPError as exc:
             raise RunnerError(unreachable(exc)) from exc
         if resp.status_code >= 400:
-            raise BuilderRefused(resp.text[:500], resp.status_code)
+            raise BuilderRefused(answers.text(resp.text), resp.status_code)
         return resp
+
+    async def _read(self, model: type[Model], method: str, path: str, **options: Any) -> Model:
+        resp = await self._ask(method, path, **options)
+        try:
+            return model.model_validate_json(resp.content)
+        except ValueError as exc:
+            raise RunnerError("The build server gave no proper answer") from exc
 
     async def set_limits(self, limits: BuilderLimits) -> None:
         await self._ask("PUT", "/limits", json=limits.model_dump(mode="json"))
 
     async def status(self) -> BuilderStatus:
-        return BuilderStatus.model_validate((await self._ask("GET", "/status", timeout=20)).json())
+        return answers.status(await self._read(BuilderStatus, "GET", "/status", timeout=20))
 
     async def heads(self, spec: BuildHeadsSpec) -> BuildHeads:
-        return BuildHeads.model_validate((await self._ask("POST", "/builds/heads", json=spec.model_dump(mode="json"))).json())
+        return answers.heads(await self._read(BuildHeads, "POST", "/builds/heads", json=spec.model_dump(mode="json")))
 
     async def put_source(self, key: str, project: int, repository: int, commit: str, pack: AsyncIterator[bytes], submodule: str = "") -> None:
-        await self._ask("PUT", f"/builds/{key}/source", params={"project": project, "repository": repository, "commit": commit, "submodule": submodule}, content=pack, timeout=UPLOAD)
+        await self._ask("PUT", f"/builds/{key}/source", params={"project": project, "repository": repository, "commit": commit, "submodule": submodule}, content=pack, timeout=UPLOAD, seconds=UPLOAD_SECONDS)
 
     async def start(self, spec: BuildSpec) -> BuildState:
-        return BuildState.model_validate((await self._ask("POST", f"/builds/{spec.id}/start", json=spec.model_dump(mode="json"))).json())
+        return answers.state(await self._read(BuildState, "POST", f"/builds/{spec.id}/start", json=spec.model_dump(mode="json")))
 
     async def known(self) -> dict[str, BuildState]:
-        return BuildsKnown.model_validate((await self._ask("GET", "/builds", timeout=20)).json()).builds
+        return answers.known(await self._read(BuildsKnown, "GET", "/builds", timeout=20))
 
     async def output(self, key: str, offset: int, limit: int = OUTPUT_CHUNK) -> bytes:
-        return (await self._ask("GET", f"/builds/{key}/output", params={"offset": offset, "limit": limit})).content
+        return (await self._ask("GET", f"/builds/{key}/output", params={"offset": offset, "limit": limit}, extensions={"most": limit})).content
 
     async def results(self, key: str, offset: int, limit: int) -> bytes:
-        return (await self._ask("GET", f"/builds/{key}/results", params={"offset": offset, "limit": limit})).content
+        return (await self._ask("GET", f"/builds/{key}/results", params={"offset": offset, "limit": limit}, extensions={"most": limit})).content
 
     async def stop(self, key: str) -> None:
         await self._ask("POST", f"/builds/{key}/stop")
@@ -91,10 +108,14 @@ class BuilderClient:
         await self._ask("DELETE", f"/builds/{key}")
 
     async def forget_project(self, project_id: int) -> None:
-        await self._ask("DELETE", f"/projects/{project_id}", timeout=300)
+        await self._ask("DELETE", f"/projects/{project_id}", timeout=300, seconds=300)
 
     async def stage_update(self, data: bytes, sha256: str, commit: str) -> None:
-        await stage_update(self._client, data, sha256, commit)
+        try:
+            async with asyncio.timeout(600):
+                await stage_update(self._client, data, sha256, commit)
+        except TimeoutError as exc:
+            raise RunnerError("The build server did not take the update in time") from exc
 
     async def restart_update(self, commit: str) -> None:
         await self._ask("POST", "/update/restart", json={"commit": commit}, timeout=30)

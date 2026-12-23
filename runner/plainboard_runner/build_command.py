@@ -10,6 +10,7 @@ branch. Only the standard library, and nothing of PlainBoard's: it starts often 
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import secrets
@@ -35,6 +36,8 @@ GONE_SECONDS = 600.0  # the app does not answer for so long: the command runs he
 ASK_SECONDS = 30.0
 STOP_SECONDS = 10.0  # for a command that runs here to end, before it is killed
 READ = 1024 * 1024
+PIECE_MOST = 16 * READ  # one read of tarfile: a header, or a piece of a file
+UNFOLDED_MOST = 4400 * READ  # of the result files with their headers: more than BuildSpec.results_max_mb
 
 WRAPPER = r"""#!/bin/sh
 # Of PlainBoard, written anew at each start.
@@ -300,13 +303,33 @@ def _link_stays(parts: list[str], target: str) -> bool:
     return not any(p.lower() == ".git" for p in at)
 
 
+class _Unfolded:
+    """The archive as tarfile reads it. A few bytes can unfold to any size, on a disk and in a memory others use too."""
+
+    def __init__(self, source: gzip.GzipFile) -> None:
+        self._source = source
+
+    def read(self, size: int = -1) -> bytes:
+        if not 0 <= size <= PIECE_MOST or self._source.tell() + size > UNFOLDED_MOST:
+            raise tarfile.ReadError("they are larger than a build may bring back")
+        return self._source.read(size)
+
+    def seek(self, position: int) -> int:
+        if position > UNFOLDED_MOST:
+            raise tarfile.ReadError("they are larger than a build may bring back")
+        return self._source.seek(position)
+
+    def tell(self) -> int:
+        return self._source.tell()
+
+
 def unpack(archive: Path, top: Path) -> list[str]:
     """The files into the working tree; what was refused. The archive comes from the build, so it is not trusted:
     every path is walked from the top without following a link, and a file takes its place only when it is whole."""
     refused = []
     root = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with tarfile.open(archive, "r:gz") as tar:
+        with gzip.open(archive) as source, tarfile.open(fileobj=_Unfolded(source), mode="r:") as tar:  # type: ignore[arg-type]
             for member in tar:
                 folder = os.dup(root)
                 fresh = f".{NAME}-{secrets.token_hex(6)}"
@@ -331,11 +354,13 @@ def unpack(archive: Path, top: Path) -> list[str]:
                             os.fchmod(out.fileno(), 0o755 if member.mode & 0o100 else 0o644)
                             os.utime(out.fileno(), (member.mtime, member.mtime))
                     os.rename(fresh, parts[-1], src_dir_fd=folder, dst_dir_fd=folder)
-                except (Refused, OSError) as exc:
+                except (Refused, OSError, tarfile.TarError) as exc:
                     try:
                         os.unlink(fresh, dir_fd=folder)
                     except OSError:
                         pass
+                    if isinstance(exc, tarfile.TarError):
+                        raise
                     refused.append(f"{member.name} ({exc.strerror if isinstance(exc, OSError) else exc})")
                 finally:
                     os.close(folder)

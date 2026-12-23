@@ -45,6 +45,8 @@ class Tunnel:
         self._streams: dict[int, asyncio.Queue] = {}
         self._credit: dict[int, Credit] = {}  # streams with a window: what may still be sent
         self.flow = False  # the runner knows windows (its hello has the feature "flow")
+        self.unread_most: int | None = None  # so many bytes of a stream may wait to be read; one more ends the connection
+        self._unread: dict[int, int] = {}
         self._ids = itertools.count(1)
         self.closed = False
         self.heard = time.monotonic()
@@ -71,6 +73,7 @@ class Tunnel:
         if isinstance(frame, bytes):
             stream_id, kind, payload = unpack(frame)
             if (queue := self._streams.get(stream_id)) is not None:
+                self._came(stream_id, len(payload))
                 queue.put_nowait((kind, payload))
             return
         message = json.loads(frame)
@@ -82,7 +85,19 @@ class Tunnel:
         if credit is not None:  # answered before it took the whole body: it wants no more of it
             credit.stop()
         if (queue := self._streams.get(message.get("id"))) is not None:  # type: ignore[arg-type]
+            self._came(message["id"], len(frame))
             queue.put_nowait(("msg", message))
+
+    def _came(self, stream_id: int, size: int) -> None:
+        if self.unread_most is None:
+            return
+        self._unread[stream_id] = self._unread.get(stream_id, 0) + size
+        if self._unread[stream_id] > self.unread_most:
+            raise TunnelClosed("It sends more than it was asked for")
+
+    def taken(self, stream_id: int, size: int) -> None:
+        if stream_id in self._unread:
+            self._unread[stream_id] -= size
 
     def close(self, code: int = 1000) -> None:
         """The socket ended, or is to end (``code``, see plainboard_protocol.tunnel): everything still
@@ -106,6 +121,7 @@ class Tunnel:
     def _drop(self, stream_id: int) -> None:
         self._streams.pop(stream_id, None)
         self._credit.pop(stream_id, None)
+        self._unread.pop(stream_id, None)
 
     async def request(
         self, method: str, port: int | None, path: str, headers: list[tuple[str, str]], body: AsyncIterable[bytes], timeout: float | None, request: httpx.Request | None = None
@@ -126,7 +142,7 @@ class Tunnel:
                 if credit is not None and credit.stopped:
                     break
                 for start in range(0, len(chunk), CHUNK):
-                    if credit is not None and not await credit.take(min(CHUNK, len(chunk) - start)):
+                    if credit is not None and not await asyncio.wait_for(credit.take(min(CHUNK, len(chunk) - start)), timeout):  # it takes no more of it
                         break
                     await self.send_data(stream_id, DATA, bytes(chunk[start : start + CHUNK]))
             await self.send_json({"t": "end", "id": stream_id})
@@ -142,6 +158,9 @@ class Tunnel:
             raise
         if (kind, message) == LOST:
             raise httpx.ReadError("The runner's connection broke off", request=request)
+        if kind != "msg":
+            await self._cancel(stream_id)
+            raise httpx.ReadError("The runner gave no proper answer", request=request)
         if message.get("t") == "error":
             self._drop(stream_id)
             error = httpx.ConnectError if message.get("connect") else httpx.ReadError
@@ -186,6 +205,7 @@ class _Body(httpx.AsyncByteStream):
             except TimeoutError as exc:
                 raise httpx.ReadTimeout("The runner did not answer in time") from exc
             if kind == DATA:
+                self._tunnel.taken(self._id, len(payload))
                 yield payload
                 self._taken += len(payload)
                 if self._taken >= ACK_EVERY and self._id in self._tunnel._credit:

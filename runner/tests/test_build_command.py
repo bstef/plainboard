@@ -152,6 +152,16 @@ def packed(files: dict[str, str | tuple[str, str]]) -> bytes:
     return buffer.getvalue()
 
 
+def test_an_archive_that_unfolds_to_more_than_allowed_is_not_written(tmp_path, monkeypatch):
+    archive, top = tmp_path / "results.tar.gz", tmp_path / "top"
+    top.mkdir()
+    archive.write_bytes(packed({"small": "x", "large": "0" * 3_000_000}))
+    monkeypatch.setattr(build_command, "UNFOLDED_MOST", 1_000_000)
+    with pytest.raises(tarfile.TarError):
+        build_command.unpack(archive, top)
+    assert [p.name for p in top.iterdir() if p.stat().st_size > 1] == []
+
+
 def test_the_exact_state_goes_along_and_the_clone_stays_as_it_is(desk):
     repo = desk.repo
     (repo / "kept.txt").write_text("staged\n")
