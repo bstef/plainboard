@@ -191,7 +191,7 @@ class FakeBuilder:
         self.builds[key] = self.builds[key].model_copy(update={"output_bytes": len(self.out[key])})
 
     def ends(self, key: str, end: str = "exited", code: int | None = 0, seconds: float = 90) -> None:
-        self.builds[key] = self.builds[key].model_copy(update={"phase": "ended", "end": end, "exit_code": code, "finished_at": 1000.0 + seconds, "peak_memory_mb": 6000, "cpu_seconds": 180})
+        self.builds[key] = self.builds[key].model_copy(update={"phase": "ended", "end": end, "exit_code": code, "finished_at": 1000.0 + seconds, "peak_memory_mb": 6000, "cpu_seconds": 180, "disk_mb": 700})
 
 
 class Farm:
@@ -328,7 +328,7 @@ def test_a_check_run_goes_to_a_build_server_and_lands_what_passed(client, projec
     (train,) = client.get(f"/api/projects/{pid}/work-report?days=1").json()["trains"]
     assert train["check_seconds"] == 90  # the command's time, not the queue's
     # What it needed is what the next one asks for.
-    assert client.portal.call(_needs, "./ci.sh") == (7200, 2.0, 0)
+    assert client.portal.call(_needs, "./ci.sh") == (7200, 2.0, 700)
 
 
 async def _needs(command: str):
@@ -374,6 +374,8 @@ def test_what_a_machine_did_never_fails_a_check(client, project, farm, end):
     assert where.specs[-1].id == key and farm.runner.mirrors[key] == b""  # its log starts anew
     if end == "memory":
         assert where.specs[-1].memory_mb > box.specs[0].memory_mb
+    if end == "disk":
+        assert (box.specs[0].disk_mb, where.specs[-1].disk_mb) == (0, 700)
     where.ends(key)
     farm.look()
     land_tick(client)
