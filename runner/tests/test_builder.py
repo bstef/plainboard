@@ -11,6 +11,7 @@ import subprocess
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 
 import pytest
 from plainboard_protocol.builds import BuildEnvironment, BuilderLimits, BuildPackSpec, BuildPlace, BuildSpec
@@ -188,6 +189,11 @@ async def bench(tmp_path, monkeypatch):
         async def ready(self) -> None:
             async with asyncio.timeout(10):
                 while not self.engine.status().ready:
+                    await asyncio.sleep(0.02)
+
+        async def settled(self) -> None:
+            async with asyncio.timeout(10):
+                while not self.engine.space.settled:
                     await asyncio.sleep(0.02)
 
         def output(self, build_id: str) -> str:
@@ -467,6 +473,34 @@ async def test_the_disk_limit_drops_unused_caches_first_and_then_stops_the_growi
     assert (await bench.until(quiet)).exit_code == 0  # the other build goes on
     refused = await bench.until(await bench.start(sha, "true", disk_mb=500))
     assert refused.end == "disk" and "disk limit" in refused.detail
+
+
+async def test_room_that_a_deletion_frees_later_is_no_credit_for_the_builds_that_run(bench, monkeypatch):
+    await bench.ready()
+    s, free, go = bench.engine.space, [1000 * MB], Event()
+    await bench.settled()
+    monkeypatch.setattr(s, "free", lambda: free[0])
+    monkeypatch.setattr(space, "_remove", lambda path: go.wait(20))
+    s.begin("quiet")
+    s.path("1/7/a").mkdir(parents=True)
+    s.units["1/7/a"] = {"bytes": 100 * MB, "at": 0.0}
+    before = s.total_used()
+    try:
+        dropping = asyncio.ensure_future(s._drop("1/7/a"))
+        s.rebase()  # a measurement ends while the folder is still being deleted
+        assert s.stale and s.total_used() == before
+        s.set_layer("quiet", 10 * MB)
+        free[0] -= 10 * MB
+        assert s.total_used() == before + 10 * MB  # counted once
+    finally:
+        go.set()
+    await dropping
+    await bench.settled()
+    free[0] += 100 * MB
+    assert s.total_used() == before - 90 * MB
+    free[0] -= 50 * MB
+    assert s.total_used() == before - 40 * MB  # what is written now shows at once
+    s.end("quiet")
 
 
 async def test_cleaning_leaves_active_projects_their_share_and_what_is_in_use(bench, monkeypatch):

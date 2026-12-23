@@ -40,6 +40,7 @@ CHECKOUT_SECONDS = 1800
 DOCKER_AWAY_SECONDS = 300  # Docker restarts (an update): builds are waited for this long
 MEASURE_SECONDS = 20  # at most, while the disk is tight
 REMEASURE_SECONDS = 120  # running builds' folders, at the earliest
+STALE_SECONDS = 5  # the same when the last measurement fell into a deletion
 TEST_AGAIN_SECONDS = 60
 MIN_GROWTH = 32 * MB  # a build that wrote less is not the one that fills the disk
 PIDS = 8192
@@ -734,7 +735,8 @@ class Engine:
         log.info("Build %s of project %s: %s%s", build.spec.id, build.spec.project, end, f" {code}" if code is not None else "")
         grew = 0
         try:
-            grew = await self._clear_up(build, end)
+            with self.space.changing():  # up to space.end, nothing is awaited in between
+                grew = await self._clear_up(build, end)
         except Exception:  # its end must reach the app in any case
             log.exception("Clearing up after build %s", build.spec.id)
         build.state = final.model_copy(update={"disk_mb": grew // MB})
@@ -782,7 +784,8 @@ class Engine:
             if running.build:
                 output.trim(running.build.output)
                 running.build.starved |= self.space.free() < STARVED
-        due = time.monotonic() - self._measured > max(REMEASURE_SECONDS, 20 * self._measure_took)
+        soon = self.space.stale and self.space.settled
+        due = time.monotonic() - self._measured > max(STALE_SECONDS if soon else REMEASURE_SECONDS, 20 * self._measure_took)
         if self.space.room() >= 0:
             if due:
                 await self._measure_running(3600)
@@ -818,7 +821,7 @@ class Engine:
         for container in list(self._running):
             about = await self.docker.inspect(container, size=True)
             if container in self.space.layers and about:
-                self.space.layers[container] = int(about.get("SizeRw") or 0)
+                self.space.set_layer(container, int(about.get("SizeRw") or 0))
         self._measured = time.monotonic()
         self._measure_took = self._measured - begun
         if whole:

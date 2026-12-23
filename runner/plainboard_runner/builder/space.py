@@ -19,6 +19,8 @@ import secrets
 import shutil
 import time
 from collections import Counter
+from collections.abc import Coroutine, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from plainboard_protocol.builds import BuilderLimits
@@ -56,7 +58,9 @@ class Space:
         self._free_then = 0  # free space at the last measurement
         self._saved = ""
         self.lazy = False  # ZFS tells what a file takes only once it is written out, up to 5 s later: measured again then
-        self._trash: set[asyncio.Task] = set()
+        self._trash: set[asyncio.Task] = set()  # deletions under way
+        self._changing = 0
+        self.stale = False  # a rebase was not possible: to be made up for
         self._cleaning = asyncio.Lock()
 
     # What is there
@@ -168,9 +172,29 @@ class Space:
     def end(self, container: str) -> None:
         self._free_then += self.layers.pop(container, 0)
 
+    def set_layer(self, container: str, size: int) -> None:
+        self._free_then -= size - self.layers[container]
+        self.layers[container] = size
+
+    @contextmanager
+    def changing(self) -> Iterator[None]:
+        """Something goes that is still counted, or is no longer counted and still there."""
+        self._changing += 1
+        try:
+            yield
+        finally:
+            self._changing -= 1
+
+    @property
+    def settled(self) -> bool:
+        return not self._trash and not self._changing
+
     def rebase(self) -> None:
-        """Everything is measured: what is written from here on shows in the free space."""
-        self._free_then = self.free()
+        """Everything is measured: what is written from here on shows in the free space. Not while something is being
+        deleted: its room, free only later, would let the builds write that much more than the limit."""
+        self.stale = not self.settled
+        if not self.stale:
+            self._free_then = self.free()
 
     # How much is left
 
@@ -244,7 +268,7 @@ class Space:
         self.pins.pop(key, None)
         self._free_then += unit["bytes"]
         if key.startswith("image:"):
-            return self._remove_image(key[6:], unit.get("pulled") or "")
+            return asyncio.shield(self._delete(self._remove_image(key[6:], unit.get("pulled") or "")))
         path = self.path(key)
         gone = [self._to_trash(path)]
         if key.count("/") == 2 and not path.name.startswith("."):  # a slot
@@ -265,7 +289,10 @@ class Space:
         return self._remove_later(target)
 
     def _remove_later(self, path: Path) -> asyncio.Task:
-        task = asyncio.create_task(asyncio.to_thread(_remove, path))
+        return self._delete(asyncio.to_thread(_remove, path))
+
+    def _delete(self, work: Coroutine) -> asyncio.Task:
+        task = asyncio.create_task(work)
         self._trash.add(task)
         task.add_done_callback(self._trash.discard)
         return task
