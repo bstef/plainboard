@@ -1982,6 +1982,7 @@
   "buildServers": {
     "title": "Build servers",
     "description": "Let heavy builds and check runs run on other servers.",
+    "descriptionOwn": "Let heavy builds and check runs run on servers of your own, and choose who may use them.",
     "intro": "A build server only builds: agents, repositories and sign-ins stay here. It may go away at any time; its builds then run again somewhere else.",
     "addTitle": "Add a build server",
     "setUpTitle": "Set it up",
@@ -1993,6 +1994,7 @@
     "nowReady": "\"{{name}}\" is ready.",
     "stepSwitch": "Switch it on in the project",
     "stepSwitchHint": "Open the project's settings, section Builds, and switch on \"Use build servers\".",
+    "stepSwitchOthers": "In another person's project, its owner switches this server on there as well.",
     "closeGuide": "Close this guide",
     "editTitle": "Edit build server",
     "diskMax": "Disk space at most (GB)",
@@ -2004,16 +2006,29 @@
     "diskKeep": "Always keep free (GB)",
     "diskKeepHint": "Before the disk gets this full, PlainBoard clears what is unused or stops the build that grows.",
     "share": {
-      "all": "Everyone",
-      "people": "People",
-      "projects": "Projects"
+      "private": "Only me",
+      "people": "Selected people",
+      "projects": "Selected projects",
+      "all": "Everyone here"
     },
+    "shareOwner": "Only {{name}}",
     "shareHint": {
       "all": "Every project that switches build servers on.",
       "people": "The projects these people own.",
       "projects": "Only these projects."
     },
+    "ownShareHint": {
+      "private": "Only the projects you own.",
+      "privateOther": "Only the projects {{name}} owns.",
+      "people": "Also the projects these people own, once they choose this server there.",
+      "projects": "Also these projects. In another person's project, its owner chooses this server first.",
+      "all": "Every project here whose owner chooses this server."
+    },
+    "installation": "Belongs to this installation",
     "forAll": "For every project",
+    "forAllChosen": "For every project whose owner chooses it",
+    "forMine": "Only for your projects",
+    "forOwner": "Only for the projects of {{name}}",
     "for": {
       "people": "For the projects of: {{names}}",
       "projects": "For: {{names}}"
@@ -2061,7 +2076,9 @@
     "enable": "Use build servers",
     "enableHint": "Off: everything runs on the project's runner, as before.",
     "servers": "Servers this project may use",
-    "none": "None yet. An admin adds one or allows this project to use it.",
+    "none": "None yet. Add one of your own, or ask an admin to allow this project to use one.",
+    "foreign": "Shared by other people",
+    "foreignHint": "Switch one on, and this project's code and the secrets released for builds go to that person's machine.",
     "noneAdmin": "None yet. Add one, or allow this project to use it.",
     "manage": "Open build servers",
     "addServer": "Add a build server",

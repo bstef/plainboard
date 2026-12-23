@@ -1105,7 +1105,8 @@ export interface RunnerCreated {
 }
 
 export type BuildServerState = "connected" | "away" | "draining" | "testing" | "paused";
-export type BuildServerShare = "all" | "people" | "projects";
+/** `private`: only its owner's projects; the installation's own servers don't have it. */
+export type BuildServerShare = "private" | "people" | "projects" | "all";
 
 /** What a build server may use at most; null: the whole machine. */
 export interface BuildServerLimits {
@@ -1119,6 +1120,10 @@ export interface BuildServerLimits {
 export interface BuildServer {
   id: number;
   name: string;
+  /** Whose it is; null: the installation's. */
+  owner_id: number | null;
+  owner_name: string;
+  mine: boolean;
   state: BuildServerState;
   state_detail: string;
   /** false: it takes nothing new. */
@@ -1155,7 +1160,15 @@ export interface ProjectBuildSettings {
   arm: boolean;
   /** Names of the secrets builds get. */
   secrets: string[];
-  servers: { id: number; name: string; state: BuildServerState }[];
+  servers: {
+    id: number;
+    name: string;
+    state: BuildServerState;
+    owner_name: string;
+    /** Another person's: used only while it is chosen. */
+    foreign: boolean;
+    chosen: boolean;
+  }[];
   /** Why none of them can be used; empty: nothing is in the way. */
   servers_reason?: string;
 }

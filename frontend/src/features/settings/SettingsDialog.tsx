@@ -198,6 +198,12 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
       )}
     </>
   );
+  const buildServers: SettingsSection = {
+    id: "buildServers",
+    label: t("buildServers.title"),
+    description: t(me.is_admin ? "buildServers.description" : "buildServers.descriptionOwn"),
+    content: <BuildServersEditor />,
+  };
   const own: SettingsSection[] = me.is_admin
     ? []
     : [
@@ -214,6 +220,7 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
             </div>
           ),
         },
+        buildServers,
         { id: "tokens", label: t("tokens.title"), description: t("tokens.description"), content: <TokenUsage /> },
       ];
   const admin: SettingsSection[] = !me.is_admin || !settings.data
@@ -406,7 +413,7 @@ export function SettingsDialog({ open, onClose, section }: { open: boolean; onCl
         { id: "pause", label: t("pause.title"), description: t("pause.description"), content: <PauseEditor /> },
         { id: "search", label: t("search.title"), description: t("search.description"), content: <SearchEditor enabled={stored.semantic_search ?? true} /> },
         { id: "runners", label: t("runners.title"), description: t("runners.description"), content: <RunnersEditor /> },
-        { id: "buildServers", label: t("buildServers.title"), description: t("buildServers.description"), content: <BuildServersEditor /> },
+        buildServers,
         {
           id: "usage",
           label: t("usage.title"),

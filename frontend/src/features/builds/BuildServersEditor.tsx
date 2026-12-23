@@ -5,7 +5,7 @@ import { useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
-import { putSettings, qk, useBuildServers, useDirectory, useProjects, useSettings } from "../../api/queries";
+import { putSettings, qk, useBuildServers, useDirectory, useMe, useProjects, useSettings } from "../../api/queries";
 import type { BuildServer, BuildServerCreated, BuildServerLimits, BuildServerShare } from "../../api/types";
 import { SaveRow } from "../../components/SettingsLayout";
 import { Button, ErrorText, Field, FieldRow, IconButton, Input, MenuButton, Modal, Segmented, Spinner } from "../../components/ui";
@@ -21,18 +21,26 @@ interface Draft {
 }
 
 const NEW: Draft = { name: "", limits: { cpus: null, memory_mb: null, disk_max_gb: 200, disk_free_gb: 20 }, share: "all", user_ids: [], project_ids: [] };
-const SHARES: BuildServerShare[] = ["all", "people", "projects"];
-const complete = (d: Draft) => !!d.name.trim() && (d.share === "all" || (d.share === "people" ? d.user_ids : d.project_ids).length > 0);
+const SHARES: BuildServerShare[] = ["private", "people", "projects", "all"];
+const complete = (d: Draft) => !!d.name.trim() && (d.share === "people" ? d.user_ids.length > 0 : d.share !== "projects" || d.project_ids.length > 0);
+
+/** Whose server a form is about; null: the installation's. */
+type Owner = Pick<BuildServer, "owner_id" | "owner_name" | "mine"> | null;
+const ownerOf = (s: BuildServer): Owner => (s.owner_id === null ? null : s);
 
 /** Servers that only build: the list with their state, and the guide that adds one like an external runner
- *  (it connects out with its key, which is shown once). */
+ *  (it connects out with its key, which is shown once). An admin sees everyone's and adds the installation's,
+ *  anyone else sees and adds their own. */
 export function BuildServersEditor() {
   const { t } = useTranslation();
   const qc = useQueryClient();
+  const me = useMe();
+  const admin = !!me?.is_admin;
+  const fresh: Draft = { ...NEW, share: admin ? "all" : "private" };
   const [created, setCreated] = useState<BuildServerCreated | null>(null);
   const servers = useBuildServers((list) => !!created && list.find((s) => s.id === created.server.id)?.state !== "connected");
-  const [draft, setDraft] = useState<Draft>(NEW);
-  const [editing, setEditing] = useState<{ id: number; draft: Draft } | null>(null);
+  const [draft, setDraft] = useState<Draft>(fresh);
+  const [editing, setEditing] = useState<{ id: number; owner: Owner; draft: Draft } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
@@ -52,7 +60,7 @@ export function BuildServersEditor() {
   const add = () =>
     change(async () => {
       setCreated(await api.post<BuildServerCreated>("/build-servers", { ...draft, name: draft.name.trim() }));
-      setDraft(NEW);
+      setDraft(fresh);
     });
   const saveEdit = () =>
     editing &&
@@ -83,9 +91,10 @@ export function BuildServersEditor() {
             <ServerRow
               key={s.id}
               server={s}
+              showOwner={admin}
               onEdit={() => {
                 setError(null);
-                setEditing({ id: s.id, draft: { name: s.name, limits: s.limits, share: s.share, user_ids: s.user_ids, project_ids: s.project_ids } });
+                setEditing({ id: s.id, owner: ownerOf(s), draft: { name: s.name, limits: s.limits, share: s.share, user_ids: s.user_ids, project_ids: s.project_ids } });
               }}
               onEnable={(enabled) => void change(() => api.patch(`/build-servers/${s.id}`, { enabled }))}
               onNewKey={() => newKey(s)}
@@ -131,7 +140,12 @@ export function BuildServersEditor() {
                 )}
               </Step>
               <Step n={4} title={t("buildServers.stepSwitch")} dim={!ready}>
-                {ready && <p className="text-fg-2">{t("buildServers.stepSwitchHint")}</p>}
+                {ready && (
+                  <p className="text-fg-2">
+                    {t("buildServers.stepSwitchHint")}
+                    {created.server.owner_id !== null && (live ?? created.server).share !== "private" && ` ${t("buildServers.stepSwitchOthers")}`}
+                  </p>
+                )}
               </Step>
             </ol>
             <Button size="md" onClick={() => setCreated(null)}>
@@ -143,7 +157,7 @@ export function BuildServersEditor() {
             <p className="rounded-sm bg-sunk px-3 py-2 font-medium" data-part="build-server-warning">
               {t("buildServers.fullControl")}
             </p>
-            <ServerFields draft={draft} onChange={setDraft} />
+            <ServerFields draft={draft} owner={admin || !me ? null : { owner_id: me.id, owner_name: "", mine: true }} onChange={setDraft} />
             <Button size="md" variant="primary" onClick={add} loading={busy && !editing} disabled={!complete(draft)}>
               <Plus className="size-4" />
               {t("buildServers.add")}
@@ -153,7 +167,7 @@ export function BuildServersEditor() {
         {!editing && <ErrorText error={error} />}
       </section>
 
-      <RunnerSlots />
+      {admin && <RunnerSlots />}
 
       {createPortal(
         <Modal
@@ -172,7 +186,7 @@ export function BuildServersEditor() {
             </>
           }
         >
-          {editing && <ServerFields draft={editing.draft} onChange={(d) => setEditing({ ...editing, draft: d })} />}
+          {editing && <ServerFields draft={editing.draft} owner={editing.owner} onChange={(d) => setEditing({ ...editing, draft: d })} />}
           <ErrorText error={error} />
         </Modal>,
         document.body,
@@ -181,7 +195,7 @@ export function BuildServersEditor() {
   );
 }
 
-function ServerRow({ server: s, onEdit, onEnable, onNewKey, onRemove }: { server: BuildServer; onEdit: () => void; onEnable: (on: boolean) => void; onNewKey: () => void; onRemove: () => void }) {
+function ServerRow({ server: s, showOwner, onEdit, onEnable, onNewKey, onRemove }: { server: BuildServer; showOwner: boolean; onEdit: () => void; onEnable: (on: boolean) => void; onNewKey: () => void; onRemove: () => void }) {
   const { t } = useTranslation();
   const people = useDirectory().data ?? [];
   const projects = useProjects().data ?? [];
@@ -189,6 +203,12 @@ function ServerRow({ server: s, onEdit, onEnable, onNewKey, onRemove }: { server
     s.share === "people"
       ? people.filter((p) => s.user_ids.includes(p.id)).map((p) => p.name || p.username)
       : projects.filter((p) => s.project_ids.includes(p.id)).map((p) => p.name);
+  const shareText =
+    s.share === "all"
+      ? t(s.owner_id === null ? "buildServers.forAll" : "buildServers.forAllChosen")
+      : s.share === "private"
+        ? t(s.mine ? "buildServers.forMine" : "buildServers.forOwner", { name: s.owner_name })
+        : t(`buildServers.for.${s.share}`, { names: names.join(", ") || "–" });
   const { limits } = s;
   const figures = [
     s.cpus > 0 && (limits.cpus ? t("buildServers.cpusOf", { used: limits.cpus, count: s.cpus }) : t("buildServers.cpus", { count: s.cpus })),
@@ -212,7 +232,8 @@ function ServerRow({ server: s, onEdit, onEnable, onNewKey, onRemove }: { server
         {(s.running > 0 || s.waiting > 0) && (
           <div className="text-fg-2">{[t("buildServers.running", { count: s.running }), s.waiting > 0 && t("buildServers.waiting", { count: s.waiting })].filter(Boolean).join(" · ")}</div>
         )}
-        <div className="text-fg-3 [overflow-wrap:anywhere]">{s.share === "all" ? t("buildServers.forAll") : t(`buildServers.for.${s.share}`, { names: names.join(", ") || "–" })}</div>
+        {showOwner && <div className="text-fg-3 [overflow-wrap:anywhere]">{s.owner_id === null ? t("buildServers.installation") : t("accounts.ownedBy", { name: s.owner_name })}</div>}
+        <div className="text-fg-3 [overflow-wrap:anywhere]">{shareText}</div>
       </div>
       <IconButton label={t("common.edit")} onClick={onEdit}>
         <Pencil className="size-4" />
@@ -236,10 +257,15 @@ function ServerRow({ server: s, onEdit, onEnable, onNewKey, onRemove }: { server
 /** An empty number field means "no limit of its own". */
 const number = (value: string) => (value === "" ? null : Math.max(0, Number(value) || 0));
 
-function ServerFields({ draft, onChange }: { draft: Draft; onChange: (draft: Draft) => void }) {
+function ServerFields({ draft, owner, onChange }: { draft: Draft; owner: Owner; onChange: (draft: Draft) => void }) {
   const { t } = useTranslation();
-  const people = useDirectory().data ?? [];
+  const people = (useDirectory().data ?? []).filter((p) => p.id !== owner?.owner_id);
   const projects = useProjects().data ?? [];
+  const shares = owner ? SHARES : SHARES.filter((share) => share !== "private");
+  const shareLabel = (share: BuildServerShare) => (share === "private" && !owner?.mine ? t("buildServers.shareOwner", { name: owner?.owner_name }) : t(`buildServers.share.${share}`));
+  const shareHint = !owner
+    ? t(`buildServers.shareHint.${draft.share}`)
+    : t(`buildServers.ownShareHint.${draft.share === "private" && !owner.mine ? "privateOther" : draft.share}`, { name: owner.owner_name });
   const set = (patch: Partial<Draft>) => onChange({ ...draft, ...patch });
   const limit = (patch: Partial<BuildServerLimits>) => set({ limits: { ...draft.limits, ...patch } });
   const options = draft.share === "people" ? people.map((p) => ({ id: p.id, name: p.name || p.username })) : projects.map((p) => ({ id: p.id, name: p.name }));
@@ -255,16 +281,17 @@ function ServerFields({ draft, onChange }: { draft: Draft; onChange: (draft: Dra
           <Input type="number" min={10} value={draft.limits.disk_max_gb ?? ""} onChange={(e) => limit({ disk_max_gb: number(e.target.value) || null })} />
         </Field>
       </FieldRow>
-      <Field group label={t("accounts.share.label")} hint={t(`buildServers.shareHint.${draft.share}`)}>
+      <Field group label={t("accounts.share.label")} hint={shareHint}>
         <div className="space-y-1.5">
           <Segmented
             aria-label={t("accounts.share.label")}
             value={draft.share}
             onChange={(share) => set({ share })}
-            options={SHARES.map((share) => ({ value: share, label: t(`buildServers.share.${share}`) }))}
+            options={shares.map((share) => ({ value: share, label: shareLabel(share) }))}
             className="max-w-full flex-wrap"
           />
-          {draft.share !== "all" && (
+          {draft.share === "people" && !people.length && <p className="text-fg-3">{t("accounts.share.nobody")}</p>}
+          {(draft.share === "people" || draft.share === "projects") && options.length > 0 && (
             <ul className="flex flex-wrap gap-x-3 gap-y-0.5">
               {options.map((o) => (
                 <li key={o.id}>
