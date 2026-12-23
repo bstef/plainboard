@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import inspect
 import json
@@ -48,7 +49,7 @@ from plainboard_protocol import (
     UsageEvent,
 )
 
-from plainboard.orchestration.runner_client import RunnerError, RunnerStreamBroken, RunnerUnavailable
+from plainboard.orchestration.runner_client import RunnerError, RunnerRefused, RunnerStreamBroken, RunnerUnavailable
 
 
 # Transactions with a write that is not committed yet, and the task that wrote. Looked at when the
@@ -117,6 +118,9 @@ class FakeRunner:
         self.active: set[int] = set()  # turns streaming right now
         self.forgotten: set[int] = set()  # turns the runner lost although the app still waits for them
         self.jobs: dict[str, JobState] = {}
+        self.mirrors: dict[str, bytes] = {}  # jobs that only show a build -> their log
+        self.packs: list = []
+        self.pack_error = ""
         self.outputs: dict[str, str] = {}  # job id -> its output (job_output)
         self.scripts: dict[str, tuple[int, str]] = {}  # a dashboard script -> its exit code and stdout: its job ends at once
         self.strays: list = []  # Leftover: what agents left running outside their jobs; ``leftovers`` with stop takes them away
@@ -272,6 +276,45 @@ class FakeRunner:
             self.jobs[spec.id] = JobState(running=False, exit_code=code, log_path=f"/jobs/{spec.id}.log", tail=out[-1000:])
             self.outputs[spec.id] = f"{out}\x1e{len(out.encode())}\x1e"
         return self.jobs[spec.id]
+
+    # Builds on build servers (#299): a job without a process shows each, and the code comes from here.
+    async def mirror_job(self, key: str) -> JobState:
+        self.database_free("mirror_job")
+        if not self.reachable:
+            raise RunnerError("Runner unreachable")
+        self.mirrors.setdefault(key, b"")
+        self.jobs[key] = JobState(running=True, log_path=f"/jobs/{key}.log")
+        return self.jobs[key]
+
+    async def append_mirror(self, key: str, offset: int, data: bytes) -> int:
+        self.database_free("append_mirror")
+        if key not in self.jobs or key not in self.mirrors:
+            raise RunnerRefused("unknown job", 404)
+        if not self.jobs[key].running:
+            raise RunnerRefused("ended", 409)
+        if offset <= len(self.mirrors[key]):
+            self.mirrors[key] = self.mirrors[key][:offset] + data
+        return len(self.mirrors[key])
+
+    async def end_mirror(self, key: str, exit_code: int) -> None:
+        self.database_free("end_mirror")
+        if key not in self.jobs or key not in self.mirrors:
+            raise RunnerRefused("unknown job", 404)
+        tail = self.mirrors[key].decode()[-1000:]
+        self.jobs[key] = self.jobs[key].model_copy(update={"running": False, "exit_code": exit_code, "tail": tail, "preview": tail})
+
+    @contextlib.asynccontextmanager
+    async def pack_build(self, spec):
+        self.database_free("pack_build")
+        self.packs.append(spec)
+        if self.pack_error:
+            raise RunnerRefused(self.pack_error, 409)
+
+        async def chunks():
+            yield b"PACK"
+            yield spec.commit.encode()
+
+        yield chunks()
 
     async def job_status(self, ids: list[str]) -> dict[str, JobState]:
         if not self.reachable:

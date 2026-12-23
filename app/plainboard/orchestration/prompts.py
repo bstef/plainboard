@@ -867,6 +867,16 @@ def jobs_stopped_for_pause(jobs: list[str], limits: bool = False) -> str:
     )
 
 
+def build_environment_fails(own_image: bool, falls_back: bool, output: str) -> str:
+    """Once per image and setup script (#299): where builds run is PlainBoard's matter, what they run in is the project's."""
+    until = "until then they run as they did before" if falls_back else "until then they wait"
+    return (
+        f"The environment for this project's check runs could not be prepared: its {'image or ' if own_image else ''}setup script failed. That is no failed check, "
+        f"and {until}. Fix the setup script (update_project){' or have the user change the image' if own_image else ''}; it is tried again once it changed. "
+        f"End of its output:\n{output.strip()[-1500:] or '(none)'}"
+    )
+
+
 def leftovers_stopped(items: list[str]) -> str:
     return (
         f"You were stopped or paused, so PlainBoard stopped what you had left running in the background outside your jobs: {'; '.join(items)}. "

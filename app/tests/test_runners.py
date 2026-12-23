@@ -672,7 +672,7 @@ def test_a_revoked_token_closes_the_line_with_a_refusal_and_an_old_protocol_is_t
 
 
 def test_a_line_from_which_nothing_comes_is_taken_as_gone(client, monkeypatch):
-    from plainboard.api import runners as runners_api
+    from plainboard.api import tunnels as runners_api
 
     monkeypatch.setattr(runners_api, "DEAD_SECONDS", 0.3)
     created = _add_runner(client)
