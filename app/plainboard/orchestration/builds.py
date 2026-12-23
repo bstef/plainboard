@@ -516,7 +516,7 @@ class Builds:
                 memory_mb=max(min(b.memory_mb, build_service.memory_of(server)), 256), disk_mb=b.disk_mb, seconds=b.seconds,
                 cpus=(server.limits or {}).get("cpus"),
             )  # fmt: skip
-            sources = list(b.sources)
+            sources, failed = list(b.sources), bool(b.fails.get("pack"))
         client = self.servers.client(server_id)
         started = False
         try:
@@ -533,7 +533,10 @@ class Builds:
                 await client.start(spec)
         except RunnerRefused as exc:  # the runner has not got that commit: there the command says so itself, as ever
             log.warning("Build %s: its code could not be packed: %s", build_id, exc)
-            await self._not_given(build_id, server_id, "Its code could not be packed for a build server.", code=True)
+            if exc.status >= 500 and not failed:  # the runner's own trouble: once more
+                await self._not_given(build_id, None, pack=True)
+            else:
+                await self._not_given(build_id, server_id, "Its code could not be packed for a build server.", code=True)
         except BuilderRefused as exc:
             log.warning("Build server %s did not take build %s: %s", server_id, build_id, exc)
             await self._not_given(build_id, server_id, AGAIN["disk"] if exc.status == 507 else "Runs elsewhere: the build server did not take it.")

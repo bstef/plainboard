@@ -101,5 +101,5 @@ async def serve(
         # database connection stayed in a transaction and held SQLite's write lock (seen: a test hung for 2 min).
         with anyio.CancelScope(shield=True):
             await gone(machine_id, tunnel)
-        with contextlib.suppress(RuntimeError):
+        with contextlib.suppress(RuntimeError, WebSocketDisconnect):
             await websocket.close(code=code)
