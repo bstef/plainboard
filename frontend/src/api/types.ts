@@ -1871,6 +1871,8 @@ export interface IssueDetail extends Issue {
   attachments: Attachment[];
   /** GitHub's issue status PlainBoard last set from the linked ticket; `error`: GitHub refused it. */
   github_status: { status: string; sent: boolean; error: string } | null;
+  /** Why PlainBoard could not close it although its ticket is done; empty: nothing failed. */
+  close_error: string;
 }
 
 /** A linked project (#293): the managers of both pass bugs on to each other. */
@@ -1964,6 +1966,8 @@ export interface IssueSettings {
   auto_reply: boolean;
   templates: Record<IssueEvent, string>;
   set_assignee: boolean;
+  /** PlainBoard closes an issue at its source once its ticket is done. */
+  close_when_done: boolean;
   manager_notifications: "off" | "inbox" | "wake";
   manager_manages: boolean;
   /** Messages on pull requests: one is sent only while it has a text. */

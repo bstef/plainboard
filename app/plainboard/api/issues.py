@@ -296,7 +296,7 @@ async def get_issue(project_id: int, issue_id: int, session: Session) -> IssueDe
     status = await issue_service.status_of(session, issue)
     return IssueDetail(
         **base.model_dump(), body=issue.body, comments=comments, attachments=[AttachmentOut.model_validate(a) for a in files if not a.issue_comment_id],
-        github_status=IssueGithubStatus(**status) if status else None,
+        github_status=IssueGithubStatus(**status) if status else None, close_error=await issue_service.close_error(session, issue),
     )
 
 

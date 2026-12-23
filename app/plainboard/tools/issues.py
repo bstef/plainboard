@@ -187,7 +187,7 @@ async def issue_templates(ctx: ToolContext, args: IssueTemplatesArgs) -> str:
     if changes:
         _allowed(ctx)
         conf = await issue_service.update_settings(ctx.session, ctx.project, {"templates": changes})
-    flags = ", ".join(f"{k} {'on' if conf[k] else 'off'}" for k in ("auto_reply", "set_assignee", "manager_manages"))
+    flags = ", ".join(f"{k} {'on' if conf[k] else 'off'}" for k in ("auto_reply", "set_assignee", "close_when_done", "manager_manages"))
     texts = "\n".join(f"- {k}: {v!r}" for k, v in conf["templates"].items())
     return f"Issue settings: {flags} (the user switches these).\nTemplates:\n{texts}"
 

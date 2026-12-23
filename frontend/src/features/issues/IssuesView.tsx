@@ -420,6 +420,12 @@ function IssuePane({ id, onRemoved }: { id: number; onRemoved: () => void }) {
               </dd>
             </>
           )}
+          {i.close_error && (
+            <>
+              <dt>{t("issues.closeFailed")}</dt>
+              <dd className="min-w-0 break-words text-you-fg">{i.close_error}</dd>
+            </>
+          )}
           {i.assignee && (
             <>
               <dt>{t("issues.assignee")}</dt>

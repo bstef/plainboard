@@ -1188,6 +1188,7 @@ class IssueDetail(IssueOut):
     comments: list[IssueCommentOut]
     attachments: list[AttachmentOut]
     github_status: IssueGithubStatus | None = None
+    close_error: str = ""  # why PlainBoard could not close it although its ticket is done (#296)
 
 
 class IssuePage(BaseModel):
@@ -1338,6 +1339,7 @@ class IssueSettingsIn(BaseModel):
     auto_reply: bool | None = None
     templates: IssueTemplates | None = None
     set_assignee: bool | None = None
+    close_when_done: bool | None = None  # issues of GitHub and Gitea whose ticket becomes done (#296)
     manager_manages: bool | None = None
     pull_templates: IssueTemplates | None = None  # pull requests: each sent only with a text (#258)
 
@@ -1347,6 +1349,7 @@ class IssueSettingsOut(BaseModel):
     auto_reply: bool
     templates: dict[str, str]
     set_assignee: bool
+    close_when_done: bool
     manager_manages: bool
     pull_templates: dict[str, str]
 

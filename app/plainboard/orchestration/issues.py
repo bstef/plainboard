@@ -2,7 +2,7 @@
 
 Every tick: GitHub and Gitea sources (#283) that are due are read (every ``issues.POLL_EVERY``, at once after their webhook; a
 failure waits longer each time and stays visible on the source), and every ``issues.GONE_EVERY`` checked for issues
-deleted on GitHub (#260); the outbox goes to GitHub (replies, assignees, the issue's status: #269);
+deleted on GitHub (#260); the outbox goes to GitHub (replies, assignees, the issue's status: #269, closing it: #296);
 linked tickets' status changes go to their sources; and managers hear of new issues and comments (and pull requests and
 their changes, #258; open issues whose ticket is done, #266) in one note per project at most every ``NOTE_EVERY``. Only new issues
 (and finished tickets' open issues) wake a manager, at most once every ``WAKE_EVERY`` (a wake-up held back comes then, if the note is
@@ -114,7 +114,7 @@ class IssueWatcher:
                 except Exception as exc:
                     log.info("Issue event %s could not be sent: %s", event_id, exc)
                     await issue_service.push_failed(s, event_id, exc)
-                    if kind != "status":  # a status GitHub refuses (rights, no statuses there) holds up no reply
+                    if kind not in issue_service.SETTLED:  # a status or closing GitHub refuses (rights, no statuses there) holds up no reply
                         given_up.add(source_id)
 
     async def _follow(self, now: datetime) -> None:
