@@ -846,6 +846,7 @@ class Builds:
             b.memory_mb = min(max(b.memory_mb * 2, int(b.peak_memory_mb * 1.5)), most or b.memory_mb * 2)
         if server is not None:
             if end == "disk":
+                b.disk_mb = max(b.disk_mb, state.disk_mb if state else 0)  # the next one makes that much room first
                 self._avoid[b.id, server.id] = time.monotonic() + AVOID_SECONDS
             if end == "environment":
                 server.broken = {**(server.broken or {}), str(project.id): build_service.fingerprint(project, server)}
