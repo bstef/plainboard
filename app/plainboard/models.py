@@ -85,6 +85,8 @@ class LandingStatus(StrEnum):
 
 class TrainStatus(StrEnum):
     QUICK_FAILED = "quick_failed"  # stopped locally before CI
+    # Landed first; its check run waits for the repository's minimum interval (Repository.check_interval_minutes).
+    WAITING = "waiting"
     CHECKING = "checking"
     BLOCKED = "blocked"  # checks passed, but it could not be merged: someone has to
     LANDED = "landed"
@@ -782,6 +784,9 @@ class Repository(Timestamps, Base):
     # quick check), and the checks run on the base branch afterwards; a red base is repaired by one
     # assignment. For a development branch. Off: nothing lands before its checks passed (trains).
     land_first: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # Land first with a check command: at least this many minutes between the starts of two check runs of the
+    # base branch (0: none). What lands meanwhile is checked together by the next one (landings.check_due).
+    check_interval_minutes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     # Remove branches whose content is all on the base branch already, every hour (orchestration/tidy.py).
     tidy_branches: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     tidied_at: Mapped[datetime | None] = mapped_column(DateTime)
