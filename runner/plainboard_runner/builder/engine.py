@@ -498,7 +498,7 @@ class Engine:
 
     def _folder(self, path: Path) -> Path:
         if not path.exists():
-            path.mkdir(parents=True)
+            path.mkdir(parents=True, exist_ok=True)  # two builds of a project may make its cache folder at once
             self._give(path)
         return path
 
