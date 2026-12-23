@@ -102,8 +102,11 @@ class Space:
     def save(self) -> None:
         text = json.dumps(self.units)
         if text != self._saved:
-            _write(config.ROOT / "usage.json", text)
-            self._saved = text
+            try:
+                _write(config.ROOT / "usage.json", text)
+                self._saved = text
+            except OSError as exc:  # a full disk: written with the next change
+                log.warning("Could not write the list of sizes: %s", exc)
 
     def used(self, key: str) -> None:
         """It is in use now: the last to go."""

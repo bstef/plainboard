@@ -120,7 +120,11 @@ class Build:
     def save(self, state: BuildState | None = None) -> None:
         state = state or self.state
         spec = self.spec if state.phase != "ended" else self.spec.model_copy(update={"env": {}})  # no secrets longer than needed
-        _write(self.folder / "record.json", json.dumps({"spec": spec.model_dump(), "state": state.model_dump(), "want": self.want, "base": self.base}))
+        text = json.dumps({"spec": spec.model_dump(), "state": state.model_dump(), "want": self.want, "base": self.base})
+        try:
+            _write(self.folder / "record.json", text)
+        except OSError as exc:  # a full disk: the build goes on, only a restarted builder would not know the latest
+            log.warning("Could not write the record of build %s: %s", self.spec.id, exc)
 
 
 @dataclass
@@ -702,10 +706,21 @@ class Engine:
             await self._finish(build, "exited", "", code=ended.code, at=finished)
 
     async def _finish(self, build: Build, end: BuildEnd, detail: str, code: int | None = None, at: float | None = None) -> None:
-        layer = self.space.layers.get(build.container, 0)
         final = build.state.model_copy(update={"phase": "ended", "detail": detail, "end": end, "exit_code": code, "finished_at": at or time.time()})
         build.save(final)  # first of all: whatever happens now, the end is known
         log.info("Build %s of project %s: %s%s", build.spec.id, build.spec.project, end, f" {code}" if code is not None else "")
+        grew = 0
+        try:
+            grew = await self._clear_up(build, end)
+        except Exception:  # its end must reach the app in any case
+            log.exception("Clearing up after build %s", build.spec.id)
+        build.state = final.model_copy(update={"disk_mb": grew // MB})
+        build.container = ""
+        build.save()
+
+    async def _clear_up(self, build: Build, end: BuildEnd) -> int:
+        """Removes what only this build needed; the bytes its folders grew by."""
+        layer = self.space.layers.get(build.container, 0)
         try:
             await self.docker.remove(build.container or self._name(build))
         except DockerError:
@@ -713,20 +728,17 @@ class Engine:
         await self._drop_network(build.spec.project)
         if (build.folder / "checkout").exists():
             await self.space.discard(build.folder / "checkout")
-        keys = [*build.slots, f"{build.spec.project}/cache"]
-        grew = 0
-        if end == "disk" and build.base:  # what filled the disk goes at once, or the next build would be stopped for it
-            grew = sum(self.space.bytes_of(k) for k in build.slots)
+        if not build.base:  # it never got as far as its folders
+            return 0
+        keys, dropped = [*build.slots, f"{build.spec.project}/cache"], 0
+        if end == "disk":  # what filled the disk goes at once, or the next build would be stopped for it
+            dropped = sum(self.space.bytes_of(k) for k in build.slots)
             await asyncio.gather(*(self.space._drop(key) for key in build.slots if key in self.space.units))
             keys = keys[-1:]
-        if build.base:
-            whole = await self.space.measure(keys, timeout=5)
-            grew = max(0, grew + sum(self.space.bytes_of(k) for k in keys) - sum(build.base.values())) + layer
-            if not whole or self.space.lazy:
-                self._spawn(self.space.measure_later(keys))
-        build.state = final.model_copy(update={"disk_mb": grew // MB})
-        build.container = ""
-        build.save()
+        whole = await self.space.measure(keys, timeout=5)
+        if not whole or self.space.lazy:
+            self._spawn(self.space.measure_later(keys))
+        return max(0, dropped + sum(self.space.bytes_of(k) for k in keys) - sum(build.base.values())) + layer
 
     # Disk, while builds run
 
