@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 
 import httpx
-from plainboard_protocol.builds import MIRROR_FEATURE
+from plainboard_protocol.builds import COMMAND_FEATURE, MIRROR_FEATURE
 from plainboard_protocol.tunnel import ACK_EVERY, BYTES, CLOSE_PROTOCOL, CLOSE_REFUSED, CLOSE_REPLACED, DATA, DEAD_SECONDS, FLOW_FEATURE, HOP_HEADERS, PING_SECONDS, PROTOCOL, TEXT, Credit, pack, unpack
 from websockets.asyncio.client import ClientConnection, connect
 
@@ -41,7 +41,7 @@ MAX_BACKOFF = 60.0
 REFUSED_BACKOFF = 300.0
 REPLACED_BACKOFF = 600.0
 INSTANCE = uuid.uuid4().hex  # new with every start: PlainBoard tells a restart from a reconnect by it
-FEATURES = ["signins", "notice_keys", MIRROR_FEATURE, FLOW_FEATURE]  # what PlainBoard may send here: "signins": kept sign-ins (Credentials.login_files, signins.py); "notice_keys": notices whose reading the turn reports (notices.py); "builds": packs code and mirrors builds (build_source.py, jobs.py); "flow": windows (tunnel.py)
+FEATURES = ["signins", "notice_keys", MIRROR_FEATURE, FLOW_FEATURE, COMMAND_FEATURE]  # what PlainBoard may send here: "signins": kept sign-ins (Credentials.login_files, signins.py); "notice_keys": notices whose reading the turn reports (notices.py); "builds": packs code and mirrors builds (build_source.py, jobs.py); "flow": windows (tunnel.py); "build_command": agents have pb-build (build_command.py)
 
 
 def enabled() -> bool:

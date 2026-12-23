@@ -183,7 +183,7 @@ class Space:
         return min(rooms)
 
     def known(self) -> int:
-        records = sum(_blocks(p) for p in (config.ROOT / "builds").glob("*/output"))
+        records = sum(_blocks(p) for p in (config.ROOT / "builds").glob("*/output")) + sum(_blocks(p) for p in (config.ROOT / "builds").glob("*/results/archive"))
         return sum(u["bytes"] for u in self.units.values()) + sum(self.layers.values()) + records + self.own_image_bytes
 
     def total_used(self) -> int:

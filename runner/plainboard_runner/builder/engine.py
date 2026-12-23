@@ -25,7 +25,8 @@ from pathlib import Path
 
 from plainboard_protocol.builds import BuildEnd, BuilderLimits, BuilderStatus, BuildHeads, BuildsKnown, BuildSpec, BuildState
 
-from . import checkout, config, output
+from .. import build_command
+from . import checkout, config, output, results
 from .docker import Docker, DockerAway, DockerError
 from .images import Ended, Images, SetupFailed
 from .space import GB, MB, PIN_SECONDS, RECORD_DAYS, STARVED, NoRoom, Space, _write
@@ -37,6 +38,7 @@ POLL_SECONDS = 1.0
 STATS_SECONDS = 3.0
 STOP_GRACE_SECONDS = 10
 CHECKOUT_SECONDS = 1800
+RESULTS_SECONDS = 1800
 DOCKER_AWAY_SECONDS = 300  # Docker restarts (an update): builds are waited for this long
 MEASURE_SECONDS = 20  # at most, while the disk is tight
 REMEASURE_SECONDS = 120  # running builds' folders, at the earliest
@@ -44,18 +46,25 @@ TEST_AGAIN_SECONDS = 60
 MIN_GROWTH = 32 * MB  # a build that wrote less is not the one that fills the disk
 PIDS = 8192
 
-# Caches of downloads whose tools share them safely between builds that run at once.
+# Caches whose tools share them safely between builds that run at once, in containers of their own.
 CACHES = {
     "npm_config_cache": "npm",
     "YARN_CACHE_FOLDER": "yarn",
     "PIP_CACHE_DIR": "pip",
     "UV_CACHE_DIR": "uv",
     "GOMODCACHE": "go-mod",
+    "GOCACHE": "go-build",
     "CARGO_HOME": "cargo",
-    "GRADLE_USER_HOME": "gradle",
+    "SCCACHE_DIR": "sccache",
+    "CCACHE_DIR": "ccache",
+    "BUN_INSTALL_CACHE_DIR": "bun",
+    "DENO_DIR": "deno",
     "NUGET_PACKAGES": "nuget",
     "COMPOSER_CACHE_DIR": "composer",
 }
+# Gradle tells another process over the network to release a lock, which never reaches another container; Maven has
+# no locks. So one for each slot.
+SLOT_CACHES = {"GRADLE_USER_HOME": "gradle", "MAVEN_ARGS": "maven"}
 
 # The output goes to a file of ours. On a stop the whole group gets the signal (tini) and may finish; the
 # exit code is only written when the command ended by itself.
@@ -68,6 +77,9 @@ if [ -z "$BASH_ENV" ] && [ -f "$HOME/.profile" ]; then . "$HOME/.profile"; fi
 for own in "$HOME/.cargo/config.toml:$CARGO_HOME" "$HOME/.gradle/gradle.properties:$GRADLE_USER_HOME"; do
   if [ -f "${own%%:*}" ] && [ -n "${own#*:}" ]; then mkdir -p "${own#*:}" && cp -f "${own%%:*}" "${own#*:}/"; fi
 done
+if [ -z "$RUSTC_WRAPPER" ] && command -v sccache >/dev/null 2>&1; then export RUSTC_WRAPPER=sccache; fi
+# Only where it is used: npm warns about a setting that is not its own.
+if [ -f pnpm-lock.yaml ]; then export npm_config_store_dir=/plainboard/cache/pnpm pnpm_config_store_dir=/plainboard/cache/pnpm; fi
 # Without a sign-in here: when git asks for one that is noted, by the last helpers git takes for it (the project's own go first).
 if noted=$(mktemp -d 2>/dev/null); then
   printf '#!/bin/sh\n: >"%s/asked"\nexit 1\n' "$noted" >"$noted/ask"
@@ -77,7 +89,7 @@ if noted=$(mktemp -d 2>/dev/null); then
 fi
 shell=sh; command -v bash >/dev/null 2>&1 && shell=bash
 [ -z "$stopped" ] || exit 143
-"$shell" -c "$1"
+if [ -z "$2" ] || { mkdir -p -- "$2" && cd -- "$2"; }; then "$shell" -c "$1"; else false; fi
 code=$?
 said=$code
 [ -z "$noted" ] || { [ "$code" != 0 ] && [ -e "$noted/asked" ] && said="$code access"; rm -rf "$noted"; }
@@ -85,7 +97,7 @@ said=$code
 exit "$code"
 """
 
-CHECKOUT = r"""
+SCRIPT = r"""
 exec </dev/null >>/plainboard/output 2>&1
 python3 -I -c "$1" "$2" </plainboard/code
 code=$?
@@ -368,6 +380,14 @@ class Engine:
     def known(self) -> BuildsKnown:
         return BuildsKnown(builds={build_id: self.state(build_id) for build_id in self.builds})
 
+    def read_results(self, build_id: str, offset: int, limit: int) -> bytes:
+        try:
+            with (self.builds[build_id].folder / "results" / "archive").open("rb") as fh:
+                fh.seek(offset)
+                return fh.read(limit)
+        except FileNotFoundError:
+            return b""
+
     def read_output(self, build_id: str, offset: int, limit: int) -> bytes:
         build = self.builds[build_id]
         return output.read(build.output, build.state.phase == "ended", offset, limit)
@@ -619,9 +639,15 @@ class Engine:
             for source in spec.sources:
                 mounts.append(_mount(space.path(f"{spec.project}/{source.repository}/{spec.slot}"), f"/build/{source.folder}"))
                 mounts.append(_mount(self.store(spec.project, source.repository).objects, f"/plainboard/git/{source.repository}", read_only=True))
-            config_ = self.container(spec.project, "build", image, ["/bin/sh", "-c", RUN, "build", spec.command], mounts, memory_mb=spec.memory_mb, network=True)
+            command = build.folder / build_command.NAME  # a project's script may use it: there it only runs what it is given
+            command.write_text(build_command.wrapper())
+            command.chmod(0o755)
+            mounts.append(_mount(command, f"/usr/local/bin/{build_command.NAME}", read_only=True))
+            config_ = self.container(spec.project, "build", image, ["/bin/sh", "-c", RUN, "build", spec.command, spec.subdir], mounts, memory_mb=spec.memory_mb, network=True)
             config_["WorkingDir"] = f"/build/{spec.cwd}"
-            env = {"HOME": config.HOME, **{k: f"/plainboard/cache/{v}" for k, v in CACHES.items()}, **GIT, **spec.env, "PLAINBOARD_BUILD": spec.id, "TINI_KILL_PROCESS_GROUP": "1"}
+            caches = {k: f"/plainboard/cache/{v}" for k, v in CACHES.items()} | {k: f"/plainboard/cache/{v}/{spec.slot}" for k, v in SLOT_CACHES.items()}
+            caches["MAVEN_ARGS"] = f"-Dmaven.repo.local={caches['MAVEN_ARGS']}"
+            env = {"HOME": config.HOME, **caches, **GIT, **spec.env, "PLAINBOARD_BUILD": spec.id, "TINI_KILL_PROCESS_GROUP": "1"}
             config_["Env"] = [f"{k}={v}" for k, v in env.items()]
             config_["Labels"]["plainboard.build"] = spec.id
             host = config_["HostConfig"]
@@ -656,12 +682,38 @@ class Engine:
         code.chmod(0o644)
         mounts.append(_mount(code, "/plainboard/code", read_only=True))
         script = Path(checkout.__file__).read_text()
-        command = ["/bin/sh", "-c", CHECKOUT, "checkout", script, json.dumps(places)]
+        command = ["/bin/sh", "-c", SCRIPT, "checkout", script, json.dumps(places)]
         container, ended = await self.run_to_end(spec.project, self.container(spec.project, "checkout", self.own_image, command, mounts, memory_mb=max(spec.memory_mb, 1024)), folder, CHECKOUT_SECONDS, build.slots)
         await self.docker.remove(container)
         if ended is None or ended.code or ended.killed:
             said = _text(folder / "output")[-800:]
             raise NoRoom(f"No space left for the code: {said}") if "No space left" in said else Away(f"The code could not be checked out: {said or 'it did not end in time'}")
+
+    async def _collect(self, build: Build) -> None:
+        """The result files the build was asked for, as one archive next to its output."""
+        spec, folder = build.spec, build.folder / "results"
+        source = next(s for s in spec.sources if s.folder == spec.cwd)
+        self._tell(build, "Collecting the result files")
+        mounts = self.log_files(folder)
+        archive = folder / "archive"
+        archive.write_bytes(b"")
+        tree = self.space.path(f"{spec.project}/{source.repository}/{spec.slot}")
+        mounts += [_mount(self._give(archive), "/plainboard/results"), _mount(tree, f"/build/{source.folder}", read_only=True)]
+        code = folder / "code"
+        code.write_text(json.dumps({"patterns": spec.results, "most": spec.results_max_mb * MB}))
+        code.chmod(0o644)
+        mounts.append(_mount(code, "/plainboard/code", read_only=True))
+        command = ["/bin/sh", "-c", SCRIPT, "results", Path(results.__file__).read_text(), json.dumps({"top": f"/build/{source.folder}", "target": "/plainboard/results"})]
+        container, ended = await self.run_to_end(spec.project, self.container(spec.project, "results", self.own_image, command, mounts, memory_mb=1024), folder, RESULTS_SECONDS, [])
+        await self.docker.remove(container)
+        said = _text(folder / "output")
+        if ended is not None and (ended.killed or ended.code):
+            if "No space left" in said:
+                raise NoRoom("No space left for the result files")
+            raise Away(f"The result files could not be collected: {said[-800:]}")
+        about = json.loads(said) if ended else {"missing": [], "error": "the result files could not be collected in time"}
+        size = archive.stat().st_size if not about["error"] else 0
+        build.state = build.state.model_copy(update={"results_bytes": size, "results_missing": about["missing"], "results_error": about["error"]})
 
     async def _follow(self, build: Build, container: str) -> None:
         spec, running = build.spec, Running([*build.slots, f"{build.spec.project}/cache"], sum(build.base.values()), build)
@@ -726,7 +778,9 @@ class Engine:
         elif ended.code and "access" in _text(build.folder / "exit"):
             await self._finish(build, "access", "Git asked for a sign-in, which a build server does not have", at=finished)
         else:
-            await self._finish(build, "exited", "", code=ended.code, at=finished)
+            if build.spec.results:
+                await self._collect(build)
+            await self._finish(build, *(build.want or ("exited", "")), code=None if build.want else ended.code, at=finished)
 
     async def _finish(self, build: Build, end: BuildEnd, detail: str, code: int | None = None, at: float | None = None) -> None:
         final = build.state.model_copy(update={"phase": "ended", "detail": detail, "end": end, "exit_code": code, "finished_at": at or time.time()})
