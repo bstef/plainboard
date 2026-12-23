@@ -29,7 +29,7 @@ from .. import build_command
 from . import checkout, config, output, results
 from .docker import Docker, DockerAway, DockerError
 from .images import Ended, Images, SetupFailed
-from .space import GB, MB, PIN_SECONDS, RECORD_DAYS, STARVED, NoRoom, Space, _write
+from .space import GB, MB, MIN_ROOM, PIN_SECONDS, RECORD_DAYS, STARVED, NoRoom, Space, _write
 from .store import Store
 
 log = logging.getLogger("plainboard.builder")
@@ -42,7 +42,14 @@ RESULTS_SECONDS = 1800
 DOCKER_AWAY_SECONDS = 300  # Docker restarts (an update): builds are waited for this long
 MEASURE_SECONDS = 20  # at most, while the disk is tight
 REMEASURE_SECONDS = 120  # running builds' folders, at the earliest
-STALE_SECONDS = 5  # the same when the last measurement fell into a deletion
+SOON_SECONDS = 5  # the same when the last one fell into a deletion, or more was written since than there is room
+LOOK_SECONDS = 0.05  # between two looks at the free space when little is left
+PAUSE_SECONDS = 0.2  # until Docker has paused a container, as long as it is not known
+MOST_PAUSE = 0.5  # what takes longer is a container that waits for the disk itself and does not write
+MOST_MARGIN = 2 * GB  # stopped so far before the limit at most, when it is written very fast
+FASTEST = 10 * GB  # a second, faster than disks are: the less room, the sooner the next look
+LAZY_ROOM = 8 * GB  # with less than this ZFS is made to write out again and again
+LEAVE_SECONDS = 30  # what is being stopped or deleted is waited for before another build is judged
 TEST_AGAIN_SECONDS = 60
 MIN_GROWTH = 32 * MB  # a build that wrote less is not the one that fills the disk
 PIDS = 8192
@@ -130,6 +137,7 @@ class Build:
     container: str = ""  # while it runs
     begun: bool = False  # its task runs: one cancelled before that would never say its end
     starved: bool = False  # the disk was full while it ran
+    saving: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     @property
     def output(self) -> Path:
@@ -144,14 +152,15 @@ class Build:
         """What must not go while it runs."""
         return [*self.slots, f"{self.spec.project}/cache", *(_store_key(self.spec.project, s.repository) for s in self.spec.sources)]
 
-    def save(self, state: BuildState | None = None) -> None:
+    async def save(self, state: BuildState | None = None) -> None:
         state = state or self.state
         spec = self.spec
         if state.phase == "ended":  # no secrets longer than needed, and what only the checkout reads is long
             spec = spec.model_copy(update={"env": {}, "sources": [s.model_copy(update={"refs": {}, "submodules": []}) for s in spec.sources]})
         text = json.dumps({"spec": spec.model_dump(), "state": state.model_dump(), "want": self.want, "base": self.base})
         try:
-            _write(self.folder / "record.json", text)
+            async with self.saving:  # in their order
+                await asyncio.to_thread(_write, self.folder / "record.json", text)
         except OSError as exc:  # a full disk: the build goes on, only a restarted builder would not know the latest
             log.warning("Could not write the record of build %s: %s", self.spec.id, exc)
 
@@ -160,10 +169,18 @@ class Build:
 class Running:
     """A container that may fill the disk."""
 
-    keys: list[str]
-    base: int
+    base: dict[str, int]  # the units it writes to, with their sizes before
     build: Build | None = None
     cut: bool = False  # stopped for want of disk
+    halt: bool = False  # it is to stand still
+    frozen: bool = False  # it does
+    switch: asyncio.Task | None = None  # from one to the other
+    stubborn: bool = False  # Docker could not pause it
+    pull: asyncio.Task | None = None  # no container: an image that is being pulled
+
+    @property
+    def leaves(self) -> bool:
+        return self.cut or bool(self.build and self.build.want)
 
 
 def _store_key(project: int, repository: int) -> str:
@@ -204,6 +221,15 @@ class Engine:
         self._testing = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
         self._measured, self._measure_took = 0.0, 0.0
+        self._measuring: asyncio.Task | None = None
+        self._deciding: asyncio.Task | None = None
+        self._flushing: asyncio.Task | None = None
+        self._tolerated = 0  # so far below zero may the room be without another decision
+        self._pause_took = PAUSE_SECONDS
+        self._speed = 0.0  # bytes a second that are written now
+        self._seen: tuple[float, int] | None = None  # the last look: when, free space
+        self._share = 1.0  # how much of that is the builds', by the last decision
+        self._margin = 0  # what they still write until all containers stand still
 
     @staticmethod
     def _identity() -> str:
@@ -244,6 +270,7 @@ class Engine:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await self.space.saved()
         await self.docker.aclose()
 
     async def _prepare_docker(self) -> None:
@@ -283,7 +310,7 @@ class Engine:
                 mounts = own.get("Mounts") or []
                 if not any(m.get("Source") == m.get("Destination") and (root + "/").startswith(m["Destination"].rstrip("/") + "/") for m in mounts):
                     raise DockerError(0, f"{root} must be mounted under the same path on the server and in the builder's container")
-                spec = self.container(0, "test", self.own_image, ["/bin/sh", "-c", "echo works >/plainboard/output; echo 0 >/plainboard/exit"], self.log_files(folder), memory_mb=256)
+                spec = self.container(0, "test", self.own_image, ["/bin/sh", "-c", "echo works >/plainboard/output; echo 0 >/plainboard/exit"], await asyncio.to_thread(self.log_files, folder), memory_mb=256)
                 container, ended = await self.run_to_end(0, spec, folder, 60, [])
                 await self.docker.remove(container)
                 if ended is None or ended.code or ended.killed or (folder / "output").read_text() != "works\n":
@@ -351,11 +378,12 @@ class Engine:
         key = _store_key(project, repository)
         self.space.holds[key] += 1
         try:
-            await self.space.ensure(0)
-            await self.store(project, repository).receive(commit, chunks, self.space.room(), submodule)
-            self.space.used(key)
-            self._pin(project, repository)
-            await self.space.measure([key])
+            await self._make_room(0)
+            with self.space.adding():
+                await self.store(project, repository).receive(commit, chunks, self.space.room(), submodule)
+                self.space.used(key)
+                self._pin(project, repository)
+                await self.space.measure([key])
         finally:
             self.space.holds[key] -= 1
 
@@ -368,9 +396,9 @@ class Engine:
                 raise Missing(f"The commit {min(missing)[:12]} of repository {source.repository} is not here: send it (again)")
         if spec.id not in self.builds:
             folder = config.ROOT / "builds" / spec.id
-            self.log_files(folder)
+            await asyncio.to_thread(self.log_files, folder)
             build = self.builds[spec.id] = Build(spec, folder)
-            build.save()
+            await build.save()
             build.task = self._spawn(self._run(build))
         return self.state(spec.id)
 
@@ -398,7 +426,7 @@ class Engine:
         if build.state.phase == "ended" or build.want:
             return False
         build.want = (end, detail)
-        build.save()
+        self._spawn(build.save())
         if build.container:
             self._spawn(self._stop_container(build.container, grace))
         elif build.task and build.begun:
@@ -408,7 +436,7 @@ class Engine:
     async def _stop_container(self, container: str, grace: int) -> None:
         while True:
             try:
-                return await self.docker.stop(container, grace)
+                return await (self.docker.stop(container, grace) if grace else self.docker.kill(container))
             except DockerAway:
                 await asyncio.sleep(2)
             except DockerError as exc:
@@ -539,13 +567,14 @@ class Engine:
         container = ""
         try:
             container = await self._launch(project, name, spec)
-            running = self._running[container] = Running(keys, sum(self.space.bytes_of(k) for k in keys))
+            running = self._running[container] = Running({k: self.space.bytes_of(k) for k in keys})
             self.space.begin(container)
             deadline, pause = time.monotonic() + seconds, 0.05
             while True:
                 about = await self.docker.inspect(container)
                 if about is None:
                     raise DockerError(0, "The container is gone")
+                running.frozen |= bool(about["State"].get("Paused")) and not running.switch
                 if about["State"]["Status"] in ("exited", "dead"):
                     if running.cut:
                         raise NoRoom("The server's disk limit was reached while the build was prepared")
@@ -623,7 +652,7 @@ class Engine:
     async def _begin(self, build: Build, name: str) -> str:
         spec, space = build.spec, self.space
         self._tell(build, "Making room")
-        await space.ensure(spec.disk_mb * MB)
+        await self._make_room(spec.disk_mb * MB)
         image = await self.images.ensure(spec.project, spec.environment, spec.memory_mb, lambda detail: self._tell(build, detail))
         held = f"image:{image}"
         space.holds[held] += 1
@@ -636,7 +665,7 @@ class Engine:
             await self._checkout(build)
             space.save()
             mounts = [_mount(build.output, "/plainboard/output"), _mount(build.folder / "exit", "/plainboard/exit")]
-            mounts.append(_mount(self._folder(space.path(f"{spec.project}/cache")), "/plainboard/cache"))
+            mounts.append(_mount(await asyncio.to_thread(self._folder, space.path(f"{spec.project}/cache")), "/plainboard/cache"))
             for source in spec.sources:
                 mounts.append(_mount(space.path(f"{spec.project}/{source.repository}/{spec.slot}"), f"/build/{source.folder}"))
                 mounts.append(_mount(self.store(spec.project, source.repository).objects, f"/plainboard/git/{source.repository}", read_only=True))
@@ -656,7 +685,7 @@ class Engine:
             if spec.cpus:
                 host["NanoCpus"] = min(host.get("NanoCpus") or 1 << 62, int(min(spec.cpus, os.cpu_count() or 1) * 1e9))
             self._tell(build, "Starting")
-            build.save()
+            await build.save()
             try:
                 return await self._launch(spec.project, name, config_)
             except DockerAway:
@@ -671,15 +700,15 @@ class Engine:
     async def _checkout(self, build: Build) -> None:
         spec, space = build.spec, self.space
         folder = build.folder / "checkout"
-        mounts, places = self.log_files(folder), []
+        mounts, places = await asyncio.to_thread(self.log_files, folder), []
         for source in spec.sources:
             own = space.path(f"{spec.project}/{source.repository}")
-            tree, state = self._folder(own / spec.slot), self._folder(own / ".state" / spec.slot)
+            tree, state = await asyncio.to_thread(lambda: [self._folder(p) for p in (own / spec.slot, own / ".state" / spec.slot)])
             one = {"tree": f"/build/{source.folder}", "state": f"/plainboard/state/{source.repository}", "objects": f"/plainboard/git/{source.repository}"}
             mounts += [_mount(tree, one["tree"]), _mount(state, one["state"]), _mount(self.store(spec.project, source.repository).objects, one["objects"], read_only=True)]
             places.append(one)
         code = folder / "code"  # a file: with thousands of tags it is too long for an argument
-        code.write_text(json.dumps([source.model_dump(exclude={"repository", "folder"}) for source in spec.sources]))
+        await asyncio.to_thread(code.write_text, json.dumps([source.model_dump(exclude={"repository", "folder"}) for source in spec.sources]))
         code.chmod(0o644)
         mounts.append(_mount(code, "/plainboard/code", read_only=True))
         script = Path(checkout.__file__).read_text()
@@ -695,13 +724,13 @@ class Engine:
         spec, folder = build.spec, build.folder / "results"
         source = next(s for s in spec.sources if s.folder == spec.cwd)
         self._tell(build, "Collecting the result files")
-        mounts = self.log_files(folder)
+        mounts = await asyncio.to_thread(self.log_files, folder)
         archive = folder / "archive"
         archive.write_bytes(b"")
         tree = self.space.path(f"{spec.project}/{source.repository}/{spec.slot}")
         mounts += [_mount(self._give(archive), "/plainboard/results"), _mount(tree, f"/build/{source.folder}", read_only=True)]
         code = folder / "code"
-        code.write_text(json.dumps({"patterns": spec.results, "most": spec.results_max_mb * MB}))
+        await asyncio.to_thread(code.write_text, json.dumps({"patterns": spec.results, "most": spec.results_max_mb * MB}))
         code.chmod(0o644)
         mounts.append(_mount(code, "/plainboard/code", read_only=True))
         command = ["/bin/sh", "-c", SCRIPT, "results", Path(results.__file__).read_text(), json.dumps({"top": f"/build/{source.folder}", "target": "/plainboard/results"})]
@@ -717,7 +746,7 @@ class Engine:
         build.state = build.state.model_copy(update={"results_bytes": size, "results_missing": about["missing"], "results_error": about["error"]})
 
     async def _follow(self, build: Build, container: str) -> None:
-        spec, running = build.spec, Running([*build.slots, f"{build.spec.project}/cache"], sum(build.base.values()), build)
+        spec, running = build.spec, Running({k: build.base.get(k, 0) for k in (*build.slots, f"{build.spec.project}/cache")}, build)
         build.container = container
         self._running[container] = running
         self.space.begin(container)
@@ -738,10 +767,11 @@ class Engine:
                     continue
                 if about is None:
                     raise Away("Its container is gone")
+                running.frozen |= bool(about["State"].get("Paused")) and not running.switch  # by the former process, perhaps
                 started = _when(about["State"].get("StartedAt") or "")
                 if build.state.phase != "running":
                     build.state = BuildState(phase="running", started_at=started or time.time())
-                    build.save()
+                    await build.save()
                 if about["State"]["Status"] in ("exited", "dead"):
                     await self._judge(build, about)
                     return
@@ -785,7 +815,7 @@ class Engine:
 
     async def _finish(self, build: Build, end: BuildEnd, detail: str, code: int | None = None, at: float | None = None) -> None:
         final = build.state.model_copy(update={"phase": "ended", "detail": detail, "end": end, "exit_code": code, "finished_at": at or time.time()})
-        build.save(final)  # first of all: whatever happens now, the end is known
+        await build.save(final)  # first of all: whatever happens now, the end is known
         log.info("Build %s of project %s: %s%s", build.spec.id, build.spec.project, end, f" {code}" if code is not None else "")
         grew = 0
         try:
@@ -793,9 +823,9 @@ class Engine:
                 grew = await self._clear_up(build, end)
         except Exception:  # its end must reach the app in any case
             log.exception("Clearing up after build %s", build.spec.id)
-        build.state = final.model_copy(update={"disk_mb": grew // MB})
-        build.container = ""
-        build.save()
+        ended = final.model_copy(update={"disk_mb": grew // MB})
+        await build.save(ended)
+        build.state, build.container = ended, ""
 
     async def _clear_up(self, build: Build, end: BuildEnd) -> int:
         """Removes what only this build needed; the bytes its folders grew by."""
@@ -814,72 +844,253 @@ class Engine:
             dropped = sum(self.space.bytes_of(k) for k in build.slots)
             await asyncio.gather(*(self.space._drop(key) for key in build.slots if key in self.space.units))
             keys = keys[-1:]
-        whole = await self.space.measure(keys, timeout=5)
-        if not whole or self.space.lazy:
+        await self.space.flush()
+        if await self.space.measure(keys, timeout=5):
             self._spawn(self.space.measure_later(keys))
         return max(0, dropped + sum(self.space.bytes_of(k) for k in keys) - sum(build.base.values())) + layer
 
     # Disk, while builds run
 
+    async def _make_room(self, need: int) -> None:
+        measured = False
+        while self._running and self.space.room() < max(need, MIN_ROOM):
+            if self._deciding or self.space.room() < self._tolerated or any(r.leaves for r in self._running.values()):
+                await asyncio.sleep(POLL_SECONDS)  # one is being stopped, perhaps: its room comes back
+            elif measured:
+                break
+            else:  # others write to this disk too
+                await self._measure_running(MEASURE_SECONDS)
+                measured = True
+        await self.space.ensure(need)
+
+    async def pull(self, image: str) -> str:
+        """Under the disk limit, as a container is. What it is counted as until ``space.end``."""
+        key = f"pull:{secrets.token_hex(6)}"
+        task = asyncio.ensure_future(self.docker.pull(image))
+        running = self._running[key] = Running({}, pull=task)
+        self.space.begin(key)
+        try:
+            with self.space.adding():
+                await task
+                found = await self.docker.image(image) or {}
+                size = next((int(i.get("Size") or 0) for i in await self.docker.images() if i.get("Id") == found.get("Id")), 0)
+                self.space.set_layer(key, size)
+            return key
+        except BaseException as exc:
+            task.cancel()
+            self.space.end(key)
+            if running.cut and isinstance(exc, asyncio.CancelledError):
+                raise NoRoom(f"The server's disk limit was reached while the image {image} was pulled") from exc
+            raise
+        finally:
+            self._running.pop(key, None)
+
     async def _watch(self) -> None:
+        pause = POLL_SECONDS
         while True:
-            await asyncio.sleep(POLL_SECONDS)
+            await asyncio.sleep(pause)
+            pause = POLL_SECONDS
             if not self._running:
+                self.space.rebase()
                 continue
             try:
-                await self._look_at_disk()
-            except DockerError as exc:
-                log.warning("Looking at the disk: %s", exc)
+                pause = min(pause, max(LOOK_SECONDS, self._look_at_disk() / FASTEST))
             except Exception:
                 log.exception("Looking at the disk")
 
-    async def _look_at_disk(self) -> None:
+    def _look_at_disk(self) -> int:
+        """Never waits, neither for a measurement nor for Docker: the free space alone tells when it gets tight. Then
+        all containers stand still until it is clear who has to go, so nothing is written meanwhile."""
+        space = self.space
         for running in self._running.values():
             if running.build:
                 output.trim(running.build.output)
-                running.build.starved |= self.space.free() < STARVED
-        soon = self.space.stale and self.space.settled
-        due = time.monotonic() - self._measured > max(STALE_SECONDS if soon else REMEASURE_SECONDS, 20 * self._measure_took)
-        if self.space.room() >= 0:
-            if due:
-                await self._measure_running(3600)
-            return
-        reserve = self.space.limits.disk_free_gb * GB
-        urgent = self.space.free() < reserve / 2
-        if not urgent:  # the guess may be wrong: others write to this disk too
-            await self._measure_running(MEASURE_SECONDS)
-        if self.space.room() >= 0 or any(r.cut or (r.build and r.build.want) for r in self._running.values()):
-            return  # one is being stopped already: its room comes back first
-        await self.space.clean(-self.space.room())
-        if self.space.room() >= 0:
-            return
-        if urgent:
-            await self._measure_running(MEASURE_SECONDS)
-        grown = {c: sum(self.space.bytes_of(k) for k in r.keys) - r.base + self.space.layers.get(c, 0) for c, r in self._running.items()}
-        if not grown:
-            return
-        container = max(grown, key=lambda c: grown[c])
-        if grown[container] < MIN_GROWTH and self.space.free() > STARVED:
-            return
-        log.warning("The disk limit is reached: stopping the container that wrote %.1f GB", grown[container] / GB)
-        running = self._running[container]
-        if running.build:
-            self.stop(running.build.spec.id, "disk", "The server's disk limit was reached while it ran", grace=2)
-        else:
-            running.cut = True
-            await self._stop_container(container, 2)
+                running.build.starved |= space.free() < STARVED
+        room = space.room()
+        if not self._deciding:
+            self._foresee(room)
+        if space.lazy and room < LAZY_ROOM and not self._flushing:
+            self._flushing = self._spawn(self._flush())
+        if room >= self._margin:
+            self._tolerated = 0
+        if self._deciding or room - self._margin < self._tolerated or (room < 0 and space.free() < STARVED):
+            self._halt(True)
+            if not self._deciding:
+                self._deciding = self._spawn(self._decide())
+            return 0
+        self._halt(False)
+        if not self._measuring:
+            soon = space.written() > room or (space.stale and space.settled)
+            if time.monotonic() - self._measured > max(SOON_SECONDS if soon else REMEASURE_SECONDS, 20 * self._measure_took):
+                self._measuring = self._spawn(self._measure_quietly())
+        return room
 
-    async def _measure_running(self, timeout: float) -> None:
+    def _foresee(self, room: int) -> None:
+        now, free = time.monotonic(), self.space.free()
+        if self._seen and now > self._seen[0]:
+            self._speed = max((self._seen[1] - free) / (now - self._seen[0]), self._speed * 0.8)  # some write in bursts
+        self._seen = now, free
+        self._share = min(1.0, self._share + 0.02)
+        self._margin = int(min(self._speed * self._share * (min(self._pause_took, MOST_PAUSE) + LOOK_SECONDS), MOST_MARGIN, max(0, self.space.total_used() + room) / 16))
+
+    async def _flush(self) -> None:
         begun = time.monotonic()
-        whole = await self.space.measure(sorted({k for r in self._running.values() for k in r.keys}), timeout)
-        for container in list(self._running):
-            about = await self.docker.inspect(container, size=True)
-            if container in self.space.layers and about:
-                self.space.set_layer(container, int(about.get("SizeRw") or 0))
-        self._measured = time.monotonic()
-        self._measure_took = self._measured - begun
-        if whole:
-            self.space.rebase()
+        try:
+            await self.space.flush()
+            await asyncio.sleep(min(POLL_SECONDS, time.monotonic() - begun))  # not all the time
+        finally:
+            self._flushing = None
+
+    def _halt(self, halt: bool) -> None:
+        for container, running in self._running.items():
+            if running.pull or (halt and running.leaves):
+                continue
+            running.halt = halt
+            if running.frozen != halt and not running.switch:
+                running.switch = self._spawn(self._switch(container, running))
+
+    async def _switch(self, container: str, running: Running) -> None:
+        try:
+            while running.frozen != running.halt:
+                halt, begun = running.halt, time.monotonic()
+                await (self.docker.pause(container) if halt else self.docker.unpause(container))
+                running.frozen, running.stubborn = halt, False
+                if halt:
+                    self._pause_took += (time.monotonic() - begun - self._pause_took) / 2
+                    self._seen = None  # what it wrote before says nothing about later
+        except DockerError as exc:  # then it is only stopped a little later
+            running.stubborn = True
+            log.warning("Could not pause %s or let it go on: %s", container[:12], exc)
+            await asyncio.sleep(POLL_SECONDS)
+        finally:
+            running.switch = None
+
+    async def _decide(self) -> None:
+        """The limit is reached, as far as the free space tells: measures, deletes what is unused, stops the one that grew most."""
+        space, margin = self.space, self._margin
+        try:
+            leaving = {c: r for c, r in self._running.items() if r.leaves}
+            for container, running in leaving.items():
+                if not running.pull:
+                    self._spawn(self._stop_container(container, 0))
+            with suppress(TimeoutError):  # what goes already gives its room back first
+                async with asyncio.timeout(LEAVE_SECONDS):
+                    while not space.settled or any(c in self._running for c in leaving) or any(r.halt and r.switch and not r.stubborn for r in self._running.values()):
+                        await asyncio.sleep(min(POLL_SECONDS, LOOK_SECONDS))
+            urgent = space.free() < space.limits.disk_free_gb * GB / 2
+            missing: set[str] = set()
+            if not urgent:  # the guess may be wrong: others write to this disk too
+                known, written = space.known(), space.written()
+                missing = await self._measure_halted()
+                if not missing and written:  # only as far as the builds are what writes so fast
+                    self._share = min(1.0, max(0.0, (space.known() - known) / written))
+                    margin = int(margin * self._share)
+            if space.room() >= margin:
+                return
+            freed = await space.clean(margin - space.room())
+            if space.room() < margin and (urgent or freed):
+                missing = await self._measure_halted()
+            if space.room() >= margin:
+                return
+            grown = await self._grown(missing)
+            if not grown:
+                return
+            container = max(grown, key=lambda c: grown[c])
+            if grown[container] < MIN_GROWTH and space.free() > STARVED:
+                self._tolerated = min(0, space.room()) - MIN_GROWTH  # none of them is to blame: they go on until one is
+                return
+            log.warning("The disk limit is reached: stopping %s, which wrote %.1f GB", container[:12], grown[container] / GB)
+            running = self._running[container]
+            if running.build:
+                self.stop(running.build.spec.id, "disk", "The server's disk limit was reached while it ran", grace=0)
+                return
+            running.cut = True
+            if running.pull:
+                running.pull.cancel()
+            else:
+                self._spawn(self._stop_container(container, 0))
+        except DockerError as exc:
+            log.warning("Looking at the disk: %s", exc)
+            await asyncio.sleep(POLL_SECONDS)
+        except Exception:
+            log.exception("Looking at the disk")
+            await asyncio.sleep(POLL_SECONDS)
+        finally:
+            self._deciding = None
+
+    async def _measure_halted(self) -> set[str]:
+        halted = {c for c, r in self._running.items() if r.frozen}
+        missing = await self._measure_running(MEASURE_SECONDS)
+        if not missing and halted == {c for c, r in self._running.items() if not r.leaves}:
+            self.space.rebase()  # all stood still: what was written meanwhile is not theirs
+        return missing
+
+    async def _grown(self, missing: set[str]) -> dict[str, int]:
+        """What each container wrote. The growth of a cache several use is charged to the one that wrote most, by Docker's numbers."""
+        space, loose = self.space, self.space.written()  # loose: not found in any folder
+        running = {c: r for c, r in self._running.items() if not r.leaves}
+        users: dict[str, list[str]] = defaultdict(list)
+        for container, one in running.items():
+            for key in one.base:
+                users[key].append(container)
+        shared = {c for several in users.values() if len(several) > 1 for c in several}
+        wrote = dict(zip(shared, await asyncio.gather(*map(self._wrote, shared)), strict=True))
+        grown = {c: loose if r.pull else space.layers.get(c, 0) + (loose if c in missing else 0) for c, r in running.items()}
+        for key, several in users.items():
+            writer = max(several, key=lambda c: wrote.get(c, (0, 0)))
+            grown[writer] += space.bytes_of(key) - running[writer].base[key] + (loose if key in missing else 0)
+            for container in several:  # the others are not blamed for it when that one is gone
+                if container != writer:
+                    running[container].base[key] = space.bytes_of(key)
+        return grown
+
+    async def _wrote(self, container: str) -> tuple[int, int]:
+        """To the disk or still in memory; then the CPU time, for file systems that do not count for containers (ZFS)."""
+        try:
+            stats = await self.docker.stats(container)
+        except DockerError:
+            return 0, 0
+        done = sum(int(n.get("value") or 0) for n in (stats.get("blkio_stats") or {}).get("io_service_bytes_recursive") or [] if str(n.get("op")).lower() == "write")
+        memory = (stats.get("memory_stats") or {}).get("stats") or {}
+        cpu = ((stats.get("cpu_stats") or {}).get("cpu_usage") or {}).get("total_usage")
+        return done + int(memory.get("file_dirty") or 0) + int(memory.get("file_writeback") or 0), int(cpu or 0)
+
+    async def _measure_quietly(self) -> None:
+        try:
+            await self._measure_running(3600, urgent=False)
+        except DockerError as exc:
+            log.warning("Measuring the builds' folders: %s", exc)
+        except Exception:
+            log.exception("Measuring the builds' folders")
+        finally:
+            self._measuring = None
+
+    async def _measure_running(self, timeout: float, urgent: bool = True) -> set[str]:
+        """What was not measured in time: folders and containers."""
+        begun, space = time.monotonic(), self.space
+        await space.flush()
+        containers = [c for c, r in self._running.items() if not r.pull]
+        missing = set(containers)
+
+        async def layer(container: str) -> None:
+            with suppress(TimeoutError):
+                async with asyncio.timeout(timeout):
+                    about = await self.docker.inspect(container, size=True)
+                    if container in space.layers and about:
+                        space.set_layer(container, int(about.get("SizeRw") or 0))
+                    missing.discard(container)
+
+        mark = space.mark()
+        try:
+            late, *_ = await asyncio.gather(space.measure(sorted({k for r in self._running.values() for k in r.base}), timeout, urgent), *map(layer, containers))
+            missing |= late
+            if mark and not missing:
+                space.rebase(mark)
+        finally:
+            space.unmark(mark)
+            self._measured = time.monotonic()
+            self._measure_took = self._measured - begun
+        return missing
 
 
 def _mount(source: Path, target: str, read_only: bool = False) -> dict:

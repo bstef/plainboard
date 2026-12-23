@@ -3,7 +3,7 @@
 Every unit that can go by itself (a slot's folder, a project's code store and cache, a prepared image) is
 in a list with its size and last use. A size is measured when something changed it, which is only after a
 build, so no build waits for a scan of everything. Between two measurements the file system's free space
-tells how much was written since.
+tells how much was written since; a measurement counts from its beginning, so what is written meanwhile shows.
 
 What a running build uses is held and never touched; taking a unit away is one rename, so nobody waits for
 the deletion either. The longest unused goes first, but a project built in the last ``ACTIVE_DAYS`` is only
@@ -17,6 +17,7 @@ import logging
 import os
 import secrets
 import shutil
+import tempfile
 import time
 from collections import Counter
 from collections.abc import Coroutine, Iterator
@@ -38,6 +39,7 @@ MIN_ROOM = 512 * MB  # a build needs at least this
 HEADROOM = 2 * GB  # freed beyond what was short, so the next look does not clean again
 RECORD_DAYS = 7
 STARVED = 256 * MB  # so little free: programs fail for want of disk
+SAME_ROOM = 64 * MB  # two file systems whose free space differs by less share it
 
 
 class NoRoom(Exception):
@@ -55,11 +57,15 @@ class Space:
         self.layers: dict[str, int] = {}  # running container -> bytes it wrote outside its mounts
         self.own_image = ""
         self.own_image_bytes = 0
-        self._free_then = 0  # free space at the last measurement
+        self._shared = True  # Docker's files and the builds' folders are on one file system
+        self._then = [0]  # free space at the last measurement: for the builds' folders (first) and for Docker's files (last)
+        self._marks: list[list[int]] = []  # the same for the measurements under way
         self._saved = ""
+        self._saving: asyncio.Task | None = None
         self.lazy = False  # ZFS tells what a file takes only once it is written out, up to 5 s later: measured again then
         self._trash: set[asyncio.Task] = set()  # deletions under way
         self._changing = 0
+        self._adding = 0
         self.stale = False  # a rebase was not possible: to be made up for
         self._cleaning = asyncio.Lock()
 
@@ -69,7 +75,7 @@ class Space:
         for name in ("projects", "builds", "trash"):
             (config.ROOT / name).mkdir(parents=True, exist_ok=True)
         config.ROOT.chmod(0o711)
-        self.lazy = _file_system(config.ROOT) == "zfs"
+        self.lazy = _file_system(config.ROOT) in ("zfs", "overlay")  # an overlay may lie on ZFS
         try:
             self.units = json.loads((config.ROOT / "usage.json").read_text())
         except (OSError, ValueError):
@@ -80,7 +86,8 @@ class Space:
             pass
         there = self._on_disk()
         self.units = {k: v for k, v in self.units.items() if k in there or k.startswith("image:")}
-        self._free_then = self.free()
+        self._shared = _same_room()
+        self.rebase()
         for path in (config.ROOT / "trash").iterdir():
             self._remove_later(path)
 
@@ -104,13 +111,23 @@ class Space:
         return config.ROOT / "projects" / key
 
     def save(self) -> None:
-        text = json.dumps(self.units)
-        if text != self._saved:
-            try:
-                _write(config.ROOT / "usage.json", text)
+        if self._saving is None:
+            self._saving = asyncio.create_task(self._save())
+
+    async def _save(self) -> None:
+        """Beside everything else: on a busy disk even a small file takes a while."""
+        try:
+            while (text := json.dumps(self.units)) != self._saved:
+                await asyncio.to_thread(_write, config.ROOT / "usage.json", text)
                 self._saved = text
-            except OSError as exc:  # a full disk: written with the next change
-                log.warning("Could not write the list of sizes: %s", exc)
+        except OSError as exc:  # a full disk: written with the next change
+            log.warning("Could not write the list of sizes: %s", exc)
+        finally:
+            self._saving = None
+
+    async def saved(self) -> None:
+        if self._saving:
+            await self._saving
 
     def used(self, key: str) -> None:
         """It is in use now: the last to go."""
@@ -121,20 +138,20 @@ class Space:
 
     def _set(self, key: str, size: int) -> None:
         unit = self.units.setdefault(key, {"bytes": 0, "at": time.time()})
-        self._free_then -= size - unit["bytes"]  # known now: no longer to be guessed from the free space
+        self._then[_where(key)] -= size - unit["bytes"]  # known now: no longer to be guessed from the free space
         unit["bytes"] = size
 
-    async def measure(self, keys: list[str], timeout: float = 3600) -> bool:
-        """False: not all of it was measured in time."""
+    async def measure(self, keys: list[str], timeout: float = 3600, urgent: bool = False) -> set[str]:
+        """What was not measured in time."""
         paths = {str(self.path(k)): k for k in keys if not k.startswith("image:") and self.path(k).exists()}
         if not paths:
-            return True
-        found = await asyncio.to_thread(sizes, list(paths), timeout)
+            return set()
+        found = await asyncio.to_thread(sizes, list(paths), timeout, urgent=urgent)
         for path, (size, _newest) in found.items():
             if self.path(paths[path]).exists():
                 self._set(paths[path], size)
         self.save()
-        return len(found) == len(paths)
+        return {key for path, key in paths.items() if path not in found}
 
     async def measure_later(self, keys: list[str]) -> None:
         await asyncio.sleep(10)
@@ -170,10 +187,10 @@ class Space:
         self.layers[container] = 0
 
     def end(self, container: str) -> None:
-        self._free_then += self.layers.pop(container, 0)
+        self._gone(-1, self.layers.pop(container, 0))
 
     def set_layer(self, container: str, size: int) -> None:
-        self._free_then -= size - self.layers[container]
+        self._then[-1] -= size - self.layers[container]
         self.layers[container] = size
 
     @contextmanager
@@ -185,26 +202,64 @@ class Space:
         finally:
             self._changing -= 1
 
+    @contextmanager
+    def adding(self) -> Iterator[None]:
+        """Something comes that is counted only when all of it is there."""
+        self._adding += 1
+        try:
+            yield
+        finally:
+            self._adding -= 1
+
     @property
     def settled(self) -> bool:
         return not self._trash and not self._changing
 
-    def rebase(self) -> None:
-        """Everything is measured: what is written from here on shows in the free space. Not while something is being
-        deleted: its room, free only later, would let the builds write that much more than the limit."""
-        self.stale = not self.settled
-        if not self.stale:
-            self._free_then = self.free()
+    def mark(self) -> list[int] | None:
+        """A measurement of everything begins. Not while something is being deleted: its room, free only later, would let
+        the builds write that much more than the limit."""
+        self.stale = not self.settled or self._adding > 0
+        if self.stale:
+            return None
+        self._marks.append(self._rooms())
+        return self._marks[-1]
+
+    def unmark(self, mark: list[int] | None) -> None:
+        self._marks = [m for m in self._marks if m is not mark]
+
+    def rebase(self, mark: list[int] | None = None) -> None:
+        """Everything is measured: what was written since the mark (now, without one) shows in the free space."""
+        mark = mark or self.mark()
+        if mark and any(m is mark for m in self._marks):  # else a later measurement was faster
+            while self._marks.pop(0) is not mark:
+                pass
+            self._then = mark
+
+    def _gone(self, where: int, size: int) -> None:
+        """No longer counted: still written until the disk has it back."""
+        for rooms in (self._then, *self._marks):
+            rooms[where] += size
+
+    async def flush(self) -> None:
+        """From here on the sizes and the free space tell all that was written."""
+        if self.lazy:
+            await asyncio.to_thread(_write_out)
 
     # How much is left
 
     def free(self) -> int:
-        """On the fuller of the two file systems: the builds' folders and (this container's own) Docker's."""
-        rooms = []
-        for path in (config.ROOT, Path("/")):
-            st = os.statvfs(path)
-            rooms.append(st.f_bavail * st.f_frsize)
-        return min(rooms)
+        """On the fuller of the two file systems: the builds' folders and Docker's."""
+        return min(self._rooms())
+
+    def _rooms(self) -> list[int]:
+        return [_free(config.ROOT)] if self._shared else [_free(config.ROOT), _free(Path("/"))]  # "/": this container's own files
+
+    def written(self) -> int:
+        """Since the last measurement, by whomever."""
+        now = self._rooms()
+        if self.settled:  # room that others gave back, or that came late, is no credit
+            self._then = [max(then, free) for then, free in zip(self._then, now, strict=True)]
+        return sum(max(0, then - free) for then, free in zip(self._then, now, strict=True))
 
     def known(self) -> int:
         records = sum(_blocks(p) for p in (config.ROOT / "builds").glob("*/output")) + sum(_blocks(p) for p in (config.ROOT / "builds").glob("*/results/archive"))
@@ -212,7 +267,7 @@ class Space:
 
     def total_used(self) -> int:
         """Everything the builder causes; while builds run, with what was written since the last measurement."""
-        return self.known() + (max(0, self._free_then - self.free()) if self.layers else 0)
+        return self.known() + (self.written() if self.layers else 0)
 
     def room(self) -> int:
         """Bytes that may still be written; below zero: over the limit."""
@@ -266,7 +321,7 @@ class Space:
         """Takes a unit away, before the first await: from here on nobody can begin to use it."""
         unit = self.units.pop(key)
         self.pins.pop(key, None)
-        self._free_then += unit["bytes"]
+        self._gone(_where(key), unit["bytes"])
         if key.startswith("image:"):
             return asyncio.shield(self._delete(self._remove_image(key[6:], unit.get("pulled") or "")))
         path = self.path(key)
@@ -310,6 +365,30 @@ class Space:
 
 def _project(key: str) -> str:
     return key.removeprefix("image:plainboard-build:p").partition("-")[0] if key.startswith("image:") else key.partition("/")[0]
+
+
+def _where(key: str) -> int:
+    return -1 if key.startswith("image:") else 0
+
+
+def _free(path: Path) -> int:
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize
+
+
+def _same_room() -> bool:
+    own, docker = os.statvfs(config.ROOT), os.statvfs("/")
+    return own.f_blocks * own.f_frsize == docker.f_blocks * docker.f_frsize or abs(_free(config.ROOT) - _free(Path("/"))) < SAME_ROOM
+
+
+def _write_out() -> None:
+    """Asked for the holes of a file just written, ZFS writes out everything first (a sync only fills its log)."""
+    try:
+        with tempfile.TemporaryFile(dir=config.ROOT, buffering=0) as fh:
+            fh.write(os.urandom(4096))
+            os.lseek(fh.fileno(), 0, os.SEEK_HOLE)
+    except OSError as exc:  # a full disk
+        log.warning("Could not have the disk written out: %s", exc)
 
 
 def _file_system(path: Path) -> str:

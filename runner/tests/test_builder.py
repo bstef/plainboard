@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import os
@@ -51,6 +52,7 @@ class FakeDocker:
         self.networks: set[str] = set()
         self.specs: list[dict] = []  # every container ever made
         self.committed: list[str] = []
+        self.pullable: dict[str, Path] = {}  # an image that never ends coming -> where it is written to
 
     async def aclose(self) -> None: ...
 
@@ -92,14 +94,31 @@ class FakeDocker:
         stamp = lambda at: datetime.fromtimestamp(at, UTC).isoformat().replace("+00:00", "123Z")  # noqa: E731
         state = {"Status": "created" if box["proc"] is None else "running" if code is None else "exited", "ExitCode": abs(code or 0), "OOMKilled": box["oom"]}
         state |= {"StartedAt": stamp(box.get("began", time.time())), "FinishedAt": stamp(box["ended"]) if box["ended"] else "0001-01-01T00:00:00Z"}
-        return {"Id": container, "State": state, "SizeRw": box["size"]}
+        return {"Id": container, "State": state | {"Paused": box.get("paused", False)}, "SizeRw": box["size"]}
 
     async def stop(self, container: str, grace: int) -> None:
-        self.kill(container, signal.SIGTERM)
+        self.send(container, signal.SIGTERM)
         await asyncio.to_thread(self.boxes[container]["proc"].wait, 10)
 
-    def kill(self, container: str, sig: signal.Signals = signal.SIGKILL) -> None:
+    def send(self, container: str, sig: signal.Signals = signal.SIGKILL) -> None:
         os.killpg(self.boxes[container]["proc"].pid, sig)
+        self.boxes[container]["paused"] = False
+        os.killpg(self.boxes[container]["proc"].pid, signal.SIGCONT)
+
+    async def kill(self, container: str) -> None:
+        self.send(container)
+
+    async def pause(self, container: str) -> None:
+        if box := self.boxes.get(container):
+            box["paused"] = True
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(box["proc"].pid, signal.SIGSTOP)
+
+    async def unpause(self, container: str) -> None:
+        if box := self.boxes.get(container):
+            box["paused"] = False
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(box["proc"].pid, signal.SIGCONT)
 
     async def remove(self, container: str) -> None:
         if (box := self.boxes.pop(container, None)) and box["proc"] and box["proc"].poll() is None:
@@ -110,7 +129,8 @@ class FakeDocker:
         return [{"Id": name, "Names": [f"/{name}"]} for name in self.boxes]
 
     async def stats(self, container: str) -> dict:
-        return {"memory_stats": {"usage": 300 * MB, "stats": {"inactive_file": 100 * MB}}, "cpu_stats": {"cpu_usage": {"total_usage": 2_500_000_000}}}
+        wrote = [{"op": "read", "value": 9 * GB}, {"op": "write", "value": self.boxes[container].get("wrote", 0)}]
+        return {"blkio_stats": {"io_service_bytes_recursive": wrote}, "memory_stats": {"usage": 300 * MB, "stats": {"inactive_file": 100 * MB}}, "cpu_stats": {"cpu_usage": {"total_usage": 2_500_000_000}}}
 
     async def ensure_network(self, name: str, labels: dict) -> None:
         self.networks.add(name)
@@ -126,6 +146,14 @@ class FakeDocker:
         return [{"Id": "sha256:own", "RepoTags": [], "Size": 1000 * MB, "Labels": None}, *made]
 
     async def pull(self, name: str) -> None:
+        if path := self.pullable.get(name):
+            try:
+                while True:
+                    with path.open("ab") as fh:
+                        fh.write(bytes(4 * MB))
+                    await asyncio.sleep(0.05)
+            finally:
+                path.unlink()
         raise DockerError(404, "manifest unknown: not found")
 
     async def commit(self, container: str, repo: str, tag: str) -> None:
@@ -393,7 +421,7 @@ async def test_a_restarted_builder_finds_its_builds_again(bench):
     preparing = await bench.start(sha, "echo later", slot="agent-2")
     await bench.restart()
     assert set(bench.engine.known().builds) == {long, killed, preparing}
-    bench.docker.kill(next(n for n in bench.docker.builds() if killed in n))  # as when the server restarts
+    bench.docker.send(next(n for n in bench.docker.builds() if killed in n))  # as when the server restarts
     state = await bench.until(long)
     assert (state.end, state.exit_code, bench.output(long)) == ("exited", 4, "begun\ndone\n")
     assert (await bench.until(killed)).end == "lost"
@@ -463,7 +491,8 @@ async def test_the_disk_limit_drops_unused_caches_first_and_then_stops_the_growi
         listed = subprocess.run(["find", str(config.ROOT), "-type", "f", "-printf", "%s\n"], capture_output=True, text=True).stdout
         return sum(map(int, listed.split()))
 
-    monkeypatch.setattr(bench.engine.space, "free", lambda: 1000 * GB - disk())
+    bench.engine.space._shared = True
+    monkeypatch.setattr(bench.engine.space, "_rooms", lambda: [1000 * GB - disk()])
     bench.engine.space.rebase()
     bench.engine.set_limits(BuilderLimits(disk_max_gb=1060 * MB / GB, disk_free_gb=0))
     quiet = await bench.start(sha, "sleep 3; echo fine", 1, "agent-1")
@@ -477,11 +506,98 @@ async def test_the_disk_limit_drops_unused_caches_first_and_then_stops_the_growi
     assert refused.end == "disk" and "disk limit" in refused.detail
 
 
+@pytest.fixture
+async def small_disk(bench, monkeypatch):
+    """The builder may use 60 MB more. Only its own files and ``other`` count, as on a file system of its own."""
+
+    class Disk:
+        other = 0
+        most = 0
+
+        def used(self) -> int:
+            size = 0
+            for folder, _folders, files in os.walk(config.ROOT):
+                for name in files:
+                    with contextlib.suppress(OSError):
+                        size += os.lstat(os.path.join(folder, name)).st_size
+            self.most = max(self.most, size)
+            return size
+
+    disk, s = Disk(), bench.engine.space
+    monkeypatch.setattr(space, "MIN_ROOM", 1 * MB)
+    monkeypatch.setattr(space, "HEADROOM", 0)
+    monkeypatch.setattr(engine, "MIN_GROWTH", 5 * MB)
+    await bench.ready()
+    disk.sha = commit(bench.work, {"a.txt": "x", ".gitignore": "out\n"})
+    await bench.send(disk.sha)
+    await bench.settled()
+    monkeypatch.setattr(space.Space, "_rooms", lambda self: [1000 * GB - disk.used() - disk.other])
+    s._shared = True
+    s.rebase()
+    bench.engine.set_limits(BuilderLimits(disk_max_gb=(s.known() + 60 * MB) / GB, disk_free_gb=0))
+    return disk
+
+
+async def test_nothing_is_written_while_a_slow_measurement_finds_out_who_filled_the_disk(bench, small_disk, monkeypatch):
+    measure = space.sizes
+
+    def slow(*args, **kwargs):
+        time.sleep(1.5)
+        return measure(*args, **kwargs)
+
+    monkeypatch.setattr(space, "sizes", slow)
+    monkeypatch.setattr(engine, "SOON_SECONDS", 0)
+    write = "while :; do head -c 1000000 /dev/urandom >> out; sleep {}; done"
+    fast = await bench.start(small_disk.sha, write.format(0.01), slot="agent-1")
+    slower = await bench.start(small_disk.sha, "for i in $(seq 25); do head -c 1000000 /dev/urandom >> out; sleep 0.1; done", slot="agent-2")
+    state = await bench.until(fast)
+    assert state.end == "disk" and state.disk_mb > 25
+    assert (await bench.until(slower)).exit_code == 0  # it stood still meanwhile and goes on
+    assert small_disk.most < (60 + 25) * MB  # both together wrote some 60 MB a second
+
+
+async def test_who_fills_the_common_cache_is_stopped_and_not_who_shares_it(bench, small_disk):
+    quiet = await bench.start(small_disk.sha, "sleep 3; echo fine", slot="agent-1")
+    await bench.until(quiet, "running")
+    build = await bench.start(small_disk.sha, "while :; do head -c 1000000 /dev/urandom >> $npm_config_cache-more; sleep 0.02; done", slot="agent-2")
+    await bench.until(build, "running")
+    bench.docker.boxes[next(name for name in bench.docker.builds() if name.endswith(build))]["wrote"] = GB
+    assert (await bench.until(build)).end == "disk"
+    assert (await bench.until(quiet)).exit_code == 0
+
+
+async def test_what_others_write_stops_no_build(bench, small_disk):
+    build = await bench.start(small_disk.sha, "for i in $(seq 40); do head -c 500000 /dev/urandom >> out; sleep 0.05; done")
+    await bench.until(build, "running")
+    for _ in range(30):
+        small_disk.other += 40 * MB  # as fast as a build that would be stopped some time before the limit
+        await asyncio.sleep(0.05)
+    state = await bench.until(build)
+    assert (state.end, state.exit_code) == ("exited", 0)
+
+
+async def test_an_image_that_does_not_fit_is_not_pulled_to_its_end(bench, small_disk):
+    bench.docker.pullable["huge"] = config.ROOT / "layer"
+    quiet = await bench.start(small_disk.sha, "sleep 2; echo fine", slot="agent-1")
+    state = await bench.until(await bench.start(small_disk.sha, "true", environment=BuildEnvironment(image="huge")))
+    assert state.end == "disk" and "huge" in state.detail
+    assert small_disk.most < 90 * MB and not bench.docker.pullable["huge"].exists()
+    assert (await bench.until(quiet)).exit_code == 0
+
+
+async def test_a_build_paused_by_the_former_process_goes_on(bench, small_disk):
+    build = await bench.start(small_disk.sha, "sleep 0.5; echo fine")
+    await bench.until(build, "running")
+    await bench.docker.pause(bench.docker.builds()[0])
+    await bench.restart()
+    assert (await bench.until(build)).exit_code == 0
+
+
 async def test_room_that_a_deletion_frees_later_is_no_credit_for_the_builds_that_run(bench, monkeypatch):
     await bench.ready()
     s, free, go = bench.engine.space, [1000 * MB], Event()
     await bench.settled()
-    monkeypatch.setattr(s, "free", lambda: free[0])
+    monkeypatch.setattr(s, "_rooms", lambda: list(free))
     monkeypatch.setattr(space, "_remove", lambda path: go.wait(20))
     s.begin("quiet")
     s.path("1/7/a").mkdir(parents=True)
@@ -516,7 +632,7 @@ async def test_cleaning_leaves_active_projects_their_share_and_what_is_in_use(be
         s.path(key).mkdir(parents=True, exist_ok=True)
         s.units[key] = {"bytes": mb * MB, "at": now - minutes * 60}
     s.holds["1/7/held"] += 1
-    monkeypatch.setattr(s, "free", lambda: 0)
+    monkeypatch.setattr(s, "_rooms", lambda: [0])
     assert await s.clean(50 * MB) == 85 * MB
     assert set(s.units) >= {"1/7/c", "2/7/a", "1/7/held"} and not {"3/7/a", "1/7/a", "1/7/b"} & set(s.units)
     assert not s.path("1/7/a").exists() and s.path("2/7/a").exists()
