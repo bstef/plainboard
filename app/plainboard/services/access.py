@@ -109,6 +109,7 @@ RULES: tuple[Rule, ...] = (
     Rule("/api/v1/issue-events", Need.PUBLIC),
     Rule("/api/v1/issue-sources", Need.PUBLIC),
     Rule("/api/runners/connect", Need.PUBLIC),  # an external runner's socket: its own token
+    Rule("/api/build-servers/connect", Need.PUBLIC),  # a build server's socket: its own token
     # --- the installation
     Rule("/api/auth/me", Need.USER),
     Rule("/api/auth/oidc/link", Need.USER),
@@ -128,6 +129,7 @@ RULES: tuple[Rule, ...] = (
     Rule("/api/database", Need.ADMIN),  # the move to PostgreSQL restarts the installation
     Rule("/api/runners", Need.ADMIN),  # external runners: their tokens and machines
     Rule("/api/runners/choices", Need.USER),  # names only: where the user's new project may start
+    Rule("/api/build-servers", Need.ADMIN),  # build servers (#299): their tokens, machines and who may use them
     Rule("/api/usage", Need.ADMIN),  # disk and memory of the whole installation
     Rule("/api/usage/tokens", Need.USER),  # tokens per project: the list holds the user's own projects only
     Rule("/api/search", Need.ADMIN),  # semantic search across all projects: how much is indexed
@@ -165,6 +167,8 @@ RULES: tuple[Rule, ...] = (
     _project("/blocked-accounts", read=Need.OWNER),  # its owner switches one a member gave it off
     _project("/attachment-retention", read=Need.OWNER),  # what a retention setting would delete (services/retention.py)
     _project("/runner"),
+    _project("/builds", read=Need.MEMBER, write=Need.MEMBER),  # what waits and runs on build servers; a member cancels one
+    _project("/builds/settings", read=Need.MEMBER, write=Need.OWNER),  # whether it uses them, and which secrets go there
     _project("/rename"),  # its name and folder (services/renames.py): its owner
     _project("/limit-check", write=Need.MEMBER),  # read the limits now (a paused project goes on): who works in it may ask
     _project("/owner", read=Need.OWNER),  # who owns it: an admin, or its owner (services/ownership.py)  # which runner its agents use: its owner chooses

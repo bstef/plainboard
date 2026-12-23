@@ -256,7 +256,10 @@ async def delete(session: AsyncSession, user: User) -> None:
         await _keeps_an_admin(session, user)
     from . import accounts as account_service  # it imports this module
 
+    from . import builds as build_service
+
     await account_service.delete_owned(session, user)
+    await build_service.user_goes(session, user.id)
     await session.delete(user)
     await session.commit()
 

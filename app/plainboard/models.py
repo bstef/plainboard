@@ -162,6 +162,34 @@ class Runner(Timestamps, Base):
     update_told: Mapped[str] = mapped_column(String(80), default="", server_default="")  # its managers heard this about its self-update ("failed:<commit>", "manual:<commit>")
 
 
+class BuildServer(Timestamps, Base):
+    """A machine that only builds (#299): its builder connects out with its token, like an external runner
+    (orchestration/build_servers.py). Installation data, not a project's."""
+
+    __tablename__ = "build_servers"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)  # sha256 of the token, which is shown once
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())  # off: takes nothing new, what runs there ends
+    # Whose projects may build here: all, those of the people in ``user_ids`` (they own them), or ``project_ids``.
+    share: Mapped[str] = mapped_column(String(20), default="all", server_default="all")
+    user_ids: Mapped[list[int]] = mapped_column(JSON, default=list)
+    project_ids: Mapped[list[int]] = mapped_column(JSON, default=list)
+    limits: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # BuilderLimits
+    machine: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # what it said last about itself (BuilderStatus), shown while it is away
+    version: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # It kept dropping out: nothing new until then, longer each time (``pauses``).
+    paused_until: Mapped[datetime | None] = mapped_column(DateTime)
+    paused_reason: Mapped[str] = mapped_column(String(300), default="", server_default="")
+    pauses: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # Projects whose image or setup script failed here -> with which script, image and version (services/builds.fingerprint):
+    # not used for them until one of these changes.
+    broken: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    # Deleted projects whose folders are still there. A new project can get the id of a deleted one: not used for it before.
+    forget: Mapped[list[int]] = mapped_column(JSON, default=list)
+
+
 # --- projects & agents ----------------------------------------------------------------------
 
 
@@ -229,6 +257,8 @@ class Project(Timestamps, Base):
     # Issues (#252, services/issues.py): what PlainBoard may do on its own about them (auto replies, assignee, the
     # manager writing outside). None: the defaults, all off.
     issue_settings: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    # Building on build servers (#299, services/builds.settings_of). None: the defaults, off.
+    build_settings: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     # What answers people's questions (orchestration/questions.py). Empty: the default (questions.DEFAULT_*).
     ask_provider: Mapped[str] = mapped_column(String(50), default="", server_default="")
     ask_model: Mapped[str] = mapped_column(String(100), default="", server_default="")
@@ -1671,6 +1701,57 @@ class Job(Base):
     log_path: Mapped[str] = mapped_column(String(500), default="")
     action_run_id: Mapped[int | None] = mapped_column(Integer, index=True)  # it is the run of an action (#213): no agent waits for it
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class BuildStatus(StrEnum):
+    QUEUED = "queued"
+    PREPARING = "preparing"  # given to a server: the code goes there, its environment is made
+    RUNNING = "running"  # the command runs
+    DONE = "done"
+
+
+ACTIVE_BUILDS = (BuildStatus.QUEUED, BuildStatus.PREPARING, BuildStatus.RUNNING)
+
+
+class Build(Base):
+    """One command on one exact code state, with one result (#299, orchestration/builds.py). The rows are the
+    truth: after a restart of the app what runs is picked up again by its key."""
+
+    __tablename__ = "builds"
+    __table_args__ = (Index("ix_builds_project_status", "project_id", "status"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # Its id on the build server and on the project's runner, where a job without a process shows it (Train.job_id, Job.runner_id, Promotion.job_id).
+    key: Mapped[str] = mapped_column(String(32), unique=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    repository_id: Mapped[int] = mapped_column(ForeignKey("repositories.id", ondelete="CASCADE"), index=True)
+    agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"), index=True)
+    task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), index=True)
+    kind: Mapped[str] = mapped_column(String(20))  # services/builds.RANK
+    slot: Mapped[str] = mapped_column(String(100))  # whose folder on the server: "checks", "agent-12"
+    command: Mapped[str] = mapped_column(Text)
+    # [{repository, folder, commit}] and where the project's runner has them: {train} or {workspace, folder}.
+    sources: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    here: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # how it runs on the project's runner instead
+    seconds: Mapped[int | None] = mapped_column(Integer)  # time limit, from the start of the command
+    status: Mapped[str] = mapped_column(String(20), default=BuildStatus.QUEUED, index=True)
+    end: Mapped[str | None] = mapped_column(String(20))  # BuildEnd: only "exited" says something about the code
+    exit_code: Mapped[int | None] = mapped_column(Integer)
+    stop: Mapped[str] = mapped_column(String(20), default="", server_default="")  # why it was stopped: cancelled | limit
+    server_id: Mapped[int | None] = mapped_column(ForeignKey("build_servers.id", ondelete="SET NULL"), index=True)
+    server_name: Mapped[str] = mapped_column(String(100), default="", server_default="")  # stays when the server is removed
+    on_runner: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # the last resort: the project's runner runs it
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    fails: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # BuildEnd of the machine -> how often
+    reason: Mapped[str] = mapped_column(String(500), default="", server_default="")  # why it waits or ran again, for people
+    memory_mb: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # what it is expected to need
+    cpus: Mapped[float] = mapped_column(Float, default=0, server_default="0")
+    disk_mb: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    peak_memory_mb: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # what it did need
+    cpu_seconds: Mapped[float] = mapped_column(Float, default=0, server_default="0")
+    grew_mb: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
