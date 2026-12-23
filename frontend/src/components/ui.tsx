@@ -605,7 +605,15 @@ export function MenuButton({ label, icon, items, align = "right" }: { label: str
   const [menuRef, inView] = useInView<HTMLDivElement>(open);
   useDismiss(ref, open, () => setOpen(false));
   return (
-    <div ref={ref} className="relative" onKeyDown={(e) => e.key === "Escape" && setOpen(false)}>
+    <div
+      ref={ref}
+      className="relative"
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || !open) return;
+        e.stopPropagation(); // only the menu closes, not the dialog around it
+        setOpen(false);
+      }}
+    >
       <IconButton label={label} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} className={clsx(open && "bg-sunk text-fg")}>
         {icon}
       </IconButton>
