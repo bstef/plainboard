@@ -161,7 +161,7 @@ async def board(tmp_path_factory):
             yield made
         finally:
             print(sh(*COMPOSE, "logs", "--tail", "200", check=False))
-            sh(*COMPOSE, "down", "-t", "5", check=False)
+            sh(*COMPOSE, "down", "-t", "0", check=False)
             left = sh("docker", "ps", "-aq", "--filter", "label=plainboard.builder", check=False).split()
             if left:
                 sh("docker", "rm", "-f", *left, check=False)
@@ -243,6 +243,10 @@ async def test_a_build_sees_the_refs_and_submodules_of_the_clone(board, tmp_path
 
 
 async def test_a_large_pack_is_streamed_and_other_requests_go_on(board):
+    board.commit("big", {})
+    # Random data gets no smaller: without git trying to pack it (twice) the same 400 MB go over sooner.
+    sh("git", "-C", str(trains.folder("big")), "config", "core.compression", "0")
+    sh("git", "-C", str(trains.folder("big")), "config", "core.bigFileThreshold", "50m")
     big = board.commit("big", {f"{n}.bin": os.urandom(100_000_000) for n in range(4)})
 
     def peak() -> int:
@@ -280,7 +284,7 @@ async def test_a_project_sees_nothing_of_another_nor_the_builder(board):
         2,
         two,
         "find / -name 'secret-of-a*' -not -path '/proc/*' 2>/dev/null; ls /build; "
-        f"curl -sS -m 5 http://{address}:8000/ && echo REACHED; curl -sS -m 5 http://{builder}:8090/status && echo REACHED; "
+        f"(curl -sS -m 5 http://{address}:8000/ && echo REACHED) & (curl -sS -m 5 http://{builder}:8090/status && echo REACHED) & wait; "
         "ls /var/lib/plainboard-builder /plainboard/git; touch /plainboard/git/1/x; echo end",
     )
     print(text)
@@ -361,7 +365,7 @@ def _update() -> tuple[bytes, dict[str, str]]:
 async def test_builds_go_on_while_the_builder_restarts_and_updates_itself(board):
     sha = board.commit("a", {"x": "again"})
     await board.send(1, "a", sha)
-    build = await board.start(1, sha, "for i in $(seq 1 25); do echo line $i; sleep 1; done; exit 5")
+    build = await board.start(1, sha, "i=0; until [ -e /tmp/enough ]; do i=$((i+1)); echo line $i; sleep 1; done; echo $i lines; exit 5")
     await board.reach(build, "running")
     instance = board.hello["instance"]
     sh("docker", "restart", "-t", "5", "plainboard-builder")
@@ -376,9 +380,18 @@ async def test_builds_go_on_while_the_builder_restarts_and_updates_itself(board)
     instance = board.hello["instance"]
     await board.call("POST", "/update/restart", json={"commit": headers["x-plainboard-commit"]})
     assert (await board.until(back, 60))["version"] == headers["x-plainboard-commit"]
+    before = (await board.output(build)).count("\n")
+
+    async def goes_on():
+        return (await board.output(build)).count("\n") > before
+
+    await board.until(goes_on, 30)
+    sh("docker", "exec", board.container(build), "touch", "/tmp/enough")
     state = await board.reach(build)
     assert (state["end"], state["exit_code"]) == ("exited", 5)
-    assert await board.output(build) == "".join(f"line {i}\n" for i in range(1, 26))  # nothing missed, nothing twice
+    text = await board.output(build)
+    count = int(text.splitlines()[-1].split()[0])
+    assert text == "".join(f"line {i}\n" for i in range(1, count + 1)) + f"{count} lines\n"  # nothing missed, nothing twice
     await board.ready()
 
 
