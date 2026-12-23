@@ -2,22 +2,25 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
-import { qk, useBuildSettings, useMe, useSecrets } from "../../api/queries";
+import { qk, useBuildSettings, useMe, useMembers, useSecrets } from "../../api/queries";
 import type { ProjectBuildSettings, Secret } from "../../api/types";
 import { SaveRow } from "../../components/SettingsLayout";
 import { Button, Field, Input, Segmented, Spinner, Toggle } from "../../components/ui";
 import { Mark } from "../flow/parts";
 import { useShell } from "../layout/shell-context";
 
-type Form = Pick<ProjectBuildSettings, "enabled" | "fallback" | "image" | "arm" | "secrets">;
-const same = (a: Form, b: Form) => a.enabled === b.enabled && a.fallback === b.fallback && a.image === b.image && a.arm === b.arm && [...a.secrets].sort().join() === [...b.secrets].sort().join();
+type Form = Pick<ProjectBuildSettings, "enabled" | "fallback" | "image" | "arm" | "secrets"> & { chosen_servers: number[] };
+const list = (values: (string | number)[]) => [...values].sort().join();
+const same = (a: Form, b: Form) => a.enabled === b.enabled && a.fallback === b.fallback && a.image === b.image && a.arm === b.arm && list(a.secrets) === list(b.secrets) && list(a.chosen_servers) === list(b.chosen_servers);
 
 /** Whether the project's check runs use the build servers, and what happens when none can be used. */
 export function ProjectBuildsEditor({ projectId }: { projectId: number }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const { openSettings } = useShell();
-  const admin = !!useMe()?.is_admin;
+  const me = useMe();
+  const admin = !!me?.is_admin;
+  const members = useMembers(projectId).data;
   const data = useBuildSettings(projectId).data;
   const own = useSecrets(projectId).data ?? [];
   // The installation's secrets, which the project may get too: only admins can read their names.
@@ -25,7 +28,15 @@ export function ProjectBuildsEditor({ projectId }: { projectId: number }) {
   const [draft, setDraft] = useState<Partial<Form>>({});
   if (!data) return <Spinner />;
 
-  const form: Form = { enabled: data.enabled, fallback: data.fallback, image: data.image, arm: data.arm, secrets: data.secrets, ...draft };
+  const usual = data.servers.filter((s) => !s.foreign);
+  const foreign = data.servers.filter((s) => s.foreign);
+  // Whether the settings already hold a server of the reader's: an admin sees all of them there, anyone else their own.
+  const manages = admin ? data.servers.length > 0 : usual.some((s) => s.owner_name);
+  const saved: Form = { enabled: data.enabled, fallback: data.fallback, image: data.image, arm: data.arm, secrets: data.secrets, chosen_servers: foreign.filter((s) => s.chosen).map((s) => s.id) };
+  const form: Form = { ...saved, ...draft };
+  form.chosen_servers = form.chosen_servers.filter((id) => foreign.some((s) => s.id === id)); // no longer shared since
+  // Only the person the project belongs to lets its code go to someone else's machine.
+  const mayChoose = admin || !!members?.some((m) => m.user_id === me?.id && m.project_owner);
   const set = (patch: Partial<Form>) => setDraft((d) => ({ ...d, ...patch }));
   const save = async () => {
     qc.setQueryData(qk.buildSettings(projectId), await api.put<ProjectBuildSettings>(`/projects/${projectId}/builds/settings`, form));
@@ -44,9 +55,9 @@ export function ProjectBuildsEditor({ projectId }: { projectId: number }) {
 
       <section className="space-y-2" data-part="project-build-servers">
         <h3 className="font-semibold">{t("projectBuilds.servers")}</h3>
-        {data.servers.length > 0 ? (
+        {usual.length > 0 && (
           <ul>
-            {data.servers.map((s) => (
+            {usual.map((s) => (
               <li key={s.id} className="flex items-center gap-2 border-b border-line py-1.5">
                 <Mark kind={s.state === "connected" ? "done" : s.state === "paused" ? "you" : "plan"} />
                 <span className="min-w-0 flex-1 truncate font-medium">{s.name}</span>
@@ -54,15 +65,40 @@ export function ProjectBuildsEditor({ projectId }: { projectId: number }) {
               </li>
             ))}
           </ul>
-        ) : (
-          <p className="text-fg-2">{t(admin ? "projectBuilds.noneAdmin" : "projectBuilds.none")}</p>
+        )}
+        {!data.servers.length && <p className="text-fg-2">{t(admin ? "projectBuilds.noneAdmin" : "projectBuilds.none")}</p>}
+        {foreign.length > 0 && (
+          <div className="space-y-1" data-part="project-foreign-servers">
+            <h4 className="pt-2 font-medium text-fg-2">{t("projectBuilds.foreign")}</h4>
+            <ul>
+              {foreign.map((s) => (
+                <li key={s.id} className="flex items-center gap-2 border-b border-line py-1.5 touch:py-3">
+                  <div className="min-w-0 flex-1">
+                    <Toggle
+                      checked={form.chosen_servers.includes(s.id)}
+                      disabled={!mayChoose && !s.chosen}
+                      onChange={(on) => set({ chosen_servers: on ? [...form.chosen_servers, s.id] : form.chosen_servers.filter((id) => id !== s.id) })}
+                      label={
+                        <span className="[overflow-wrap:anywhere]">
+                          <span className="font-medium">{s.name}</span> <span className="text-fg-2">{t("givenAccounts.from", { name: s.owner_name })}</span>
+                        </span>
+                      }
+                    />
+                  </div>
+                  <span className="shrink-0 text-fg-2">{t(`buildServers.short.${s.state}`)}</span>
+                </li>
+              ))}
+            </ul>
+            <p className="text-fg-3">
+              {t("projectBuilds.foreignHint")}
+              {members && !mayChoose && ` ${t("projectBuilds.foreignOwnerOnly")}`}
+            </p>
+          </div>
         )}
         {data.servers_reason && <p className="text-you-fg">{data.servers_reason}</p>}
-        {admin && (
-          <Button size="sm" onClick={() => openSettings("buildServers")}>
-            {t(data.servers.length ? "projectBuilds.manage" : "projectBuilds.addServer")}
-          </Button>
-        )}
+        <Button size="sm" onClick={() => openSettings("buildServers")}>
+          {t(manages ? "projectBuilds.manage" : "projectBuilds.addServer")}
+        </Button>
       </section>
 
       {form.enabled && (
@@ -104,7 +140,7 @@ export function ProjectBuildsEditor({ projectId }: { projectId: number }) {
           </details>
         </>
       )}
-      <SaveRow dirty={!same(form, data)} onSave={save} />
+      <SaveRow dirty={!same(form, saved)} onSave={save} />
     </div>
   );
 }
