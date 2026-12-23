@@ -241,7 +241,7 @@ class Farm:
         async def once() -> None:
             self.builds._later.clear()
             self.builds._asked.clear()
-            await self.builds.tick()
+            await self.builds.tick(wait=True)
             await asyncio.gather(*self.builds._giving.values())
 
         for _ in range(times):
@@ -405,6 +405,30 @@ def test_a_short_break_of_the_line_costs_nothing(client, project, farm):
     farm.look()
     land_tick(client)
     assert landed(farm) and len(box.specs) == 1 and farm.runner.mirrors[key] == b"written meanwhile\n"
+
+
+def test_a_server_that_hangs_holds_up_no_other(client, project, farm):
+    """One is connected but answers nothing any more: what the other one built still lands."""
+    pid = project["id"]
+    _, box = farm.add()
+    check_waits(client, farm, pid)
+    farm.look()
+    _, stuck = farm.add("Stuck box")
+    box.ends(key_of(farm))
+
+    async def looks() -> None:
+        answers = asyncio.Event()
+        stuck.status = stuck.known = answers.wait
+        for _ in range(40):
+            await asyncio.wait_for(farm.builds.tick(), 5)
+            await asyncio.sleep(0.05)
+        for task in farm.builds._tasks.values():
+            task.cancel()
+
+    client.portal.call(looks)
+    assert farm.listed(pid)[0]["end"] == "exited"
+    land_tick(client)
+    assert landed(farm)
 
 
 def test_a_server_that_comes_back_late_stops_what_another_one_has_and_a_result_counts_once(client, project, farm):

@@ -22,8 +22,10 @@ import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from weakref import WeakValueDictionary
 
 from plainboard_protocol import JobState, TrainCheckSpec
 from plainboard_protocol.builds import NAME, SHA, BuildEnvironment, BuilderLimits, BuildHeadsSpec, BuildPackSpec, BuildSource, BuildSpec, BuildState
@@ -82,7 +84,11 @@ class Builds:
         self.keys: set[str] = set()  # jobs that are builds
         self._task: asyncio.Task[None] | None = None
         self._wake = asyncio.Event()
+        self._tasks: dict[tuple[str, int], asyncio.Task[None]] = {}  # (what, server or project) -> being looked at (_begin)
+        self._locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()  # build -> two servers may have it
         self._giving: dict[int, asyncio.Task[None]] = {}  # build -> being handed over
+        self._ending: set[int] = set()  # builds being cancelled on the runner
+        self._given: dict[int, float] = {}  # build -> when that ended (monotonic)
         self._copied: dict[str, tuple[int, int, bytes]] = {}  # key -> bytes read at the server, length of the log, an unfinished line
         self._new: set[int] = set()  # servers that connected and were not compared with the rows yet
         self._fresh: set[int] = set()  # ... and did not get their limits yet (not in ``connected``: nothing is read from the socket before that returns)
@@ -111,18 +117,22 @@ class Builds:
                     build.status, build.end, build.stop, build.finished_at = BuildStatus.DONE, "stopped", build_service.CANCELLED, utcnow()
                     build.reason = "Nothing waited for its result any more."
                 elif build.on_runner and build.status == BuildStatus.PREPARING:
-                    self._back(build, "")
+                    for field, value in self._queued("").items():
+                        setattr(build, field, value)
             for server_id in await s.scalars(select(BuildServer.id)):
                 self.servers.away_for(server_id)  # counts from now
             await s.commit()
         self._task = asyncio.create_task(self._loop(), name="builds")
 
     async def stop(self) -> None:
-        tasks = [t for t in (self._task, *self._giving.values()) if t]
+        tasks = [t for t in (self._task, *self._tasks.values(), *self._giving.values()) if t]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await self.servers.aclose()
+
+    def _lock(self, build_id: int) -> asyncio.Lock:
+        return self._locks.setdefault(build_id, asyncio.Lock())
 
     def wake(self) -> None:
         self._wake.set()
@@ -148,20 +158,48 @@ class Builds:
     def _testing(self) -> bool:
         return any(self.servers.connected(i) and not ((status := self.servers.status.get(i)) and status.ready) for i in self.servers.tunnels)
 
-    async def tick(self) -> bool:
-        """One look at servers and builds. False: there is nothing to follow."""
-        await asyncio.gather(*(self._look_at(server_id) for server_id in list(self.servers.tunnels) if self.servers.connected(server_id)))
+    async def tick(self, wait: bool = False) -> bool:
+        """One look at servers and builds. Whatever asks another machine is a task of its own, one at a time each, so
+        a server or runner that hangs holds up no other. ``wait``: for these too (tests). False: nothing to follow."""
+        for server_id in [i for i in self.servers.tunnels if self.servers.connected(i)]:
+            self._begin(("look", server_id), lambda i=server_id: self._look_at(i))
+        if wait:
+            await asyncio.gather(*self._tasks.values())
         async with self._runs._sm() as s:
             if time.monotonic() - self._cleaned > 3600:
                 self._cleaned = time.monotonic()
                 await s.execute(delete(Build).where(Build.status == BuildStatus.DONE, Build.finished_at < utcnow() - KEEP))
                 await s.commit()
-            busy = bool(await s.scalar(select(Build.id).where(Build.status.in_(ACTIVE_BUILDS)).limit(1)))
-        if busy or self._new:
-            await self._follow()
-        if busy:
+            rows = (await s.execute(select(Build.status, Build.server_id, Build.on_runner, Build.project_id).where(Build.status.in_(ACTIVE_BUILDS)))).all()
+        given = [r for r in rows if r.status != BuildStatus.QUEUED]
+        used = {r.server_id for r in given if r.server_id is not None}
+        for server_id in used | self._new:
+            if self.servers.connected(server_id):
+                self._begin(("builds", server_id), lambda i=server_id: self._compare(i))
+            elif server_id in used and self.servers.away_for(server_id) >= AWAY_SECONDS:
+                self._begin(("lost", server_id), lambda i=server_id: self._all_lost(i))
+        for project_id in {r.project_id for r in given if r.on_runner}:
+            self._begin(("runner", project_id), lambda i=project_id: self._follow_here(i))
+        if wait:
+            await asyncio.gather(*self._tasks.values())
+        if rows:
             await self._hand_out()
-        return busy
+        return bool(rows)
+
+    def _begin(self, what: tuple[str, int], work: Callable[[], Awaitable[None]]) -> None:
+        if what in self._tasks:
+            return
+
+        async def run() -> None:
+            try:
+                await work()
+            except RunnerError as exc:  # it is away: with the next look
+                log.info("Builds: %s %s not looked at: %s", *what, exc)
+            except Exception:
+                log.exception("Builds: looking at %s %s failed", *what)
+
+        task = self._tasks[what] = asyncio.create_task(run(), name=f"builds-{what[0]}-{what[1]}")
+        task.add_done_callback(lambda _: self._tasks.pop(what, None))
 
     # ------------------------------------------------------------------ servers
 
@@ -373,13 +411,17 @@ class Builds:
             for build_id, why in choice.reasons.items():
                 await self._waits(s, by_id[build_id], why)
             for build_id, server_id in choice.start.items():
-                b = by_id[build_id]
-                b.status, b.attempts, b.server_id, b.on_runner = BuildStatus.PREPARING, b.attempts + 1, server_id, server_id is None
-                b.server_name = servers[server_id].name if server_id is not None else ""
-                b.reason = b.reason if b.reason in AGAIN.values() else ""
-                await s.commit()
-                await self._tell(s, b)
-                self._giving[b.id] = asyncio.create_task(self._give(b.id, server_id), name=f"build-{b.id}")
+                b, lock = by_id[build_id], self._lock(build_id)
+                if lock.locked():
+                    continue  # a server that is back has it (_take_back)
+                async with lock:
+                    given = await self._set(
+                        s, b, Build.status == BuildStatus.QUEUED, status=BuildStatus.PREPARING, attempts=b.attempts + 1, server_id=server_id, on_runner=server_id is None,
+                        server_name=servers[server_id].name if server_id is not None else "", reason=b.reason if b.reason in AGAIN.values() else "",
+                    )  # fmt: skip
+                    if given:
+                        self._giving[build_id] = asyncio.create_task(self._give(build_id, server_id), name=f"build-{build_id}")
+                        await self._tell(s, b)
         for server_id in {x for x in choice.start.values() if x is not None}:
             log.info("Builds given to build server %s", server_id)
 
@@ -440,6 +482,7 @@ class Builds:
             await self._not_given(build_id, None)
         finally:
             self._giving.pop(build_id, None)
+            self._given[build_id] = time.monotonic()
             self.wake()
 
     async def _not_given(self, build_id: int, server_id: int | None, why: str = "", **fails: Any) -> None:
@@ -551,68 +594,51 @@ class Builds:
 
     # ------------------------------------------------------------------ following
 
-    async def _follow(self) -> None:
+    async def _all_lost(self, server_id: int) -> None:
         async with self._runs._sm() as s:
-            rows = (await s.execute(select(Build.server_id, Build.on_runner, Build.project_id).where(Build.status.in_((BuildStatus.PREPARING, BuildStatus.RUNNING))))).all()
-        used = {server_id for server_id, _, _ in rows if server_id is not None}
-        there = [i for i in used | self._new if self.servers.connected(i)]
+            for build_id in list(await s.scalars(select(Build.id).where(Build.server_id == server_id, Build.status.in_(ACTIVE_BUILDS)))):
+                async with self._lock(build_id):
+                    b = await s.get(Build, build_id, populate_existing=True)
+                    if b is not None and b.server_id == server_id and b.status in ACTIVE_BUILDS and b.id not in self._giving and not self.servers.connected(server_id):
+                        await self._fault(s, b, "lost")
 
-        async def ask(server_id: int) -> dict[str, BuildState] | None:
-            try:
-                return await self.servers.client(server_id).known()
-            except RunnerError as exc:
-                log.info("Builds of build server %s not read: %s", server_id, exc)
-                return None
-
-        for server_id, known in zip(there, await asyncio.gather(*(ask(i) for i in there))):
-            if known is not None:
-                self._new.discard(server_id)
-                await self._compare(server_id, known)
-        async with self._runs._sm() as s:
-            for server_id in used:
-                if self.servers.away_for(server_id) >= AWAY_SECONDS:
-                    for b in list(await s.scalars(select(Build).where(Build.server_id == server_id, Build.status.in_(ACTIVE_BUILDS)))):
-                        if b.id not in self._giving:
-                            await self._fault(s, b, "lost")
-            for project_id in {p for _, on_runner, p in rows if on_runner}:
-                try:
-                    await self._follow_here(s, project_id)
-                except RunnerError as exc:
-                    await s.rollback()
-                    log.info("Builds on the runner of project %s not read: %s", project_id, exc)
-
-    async def _compare(self, server_id: int, known: dict[str, BuildState]) -> None:
+    async def _compare(self, server_id: int) -> None:
         """What the server knows against the rows."""
         client = self.servers.client(server_id)
+        asked = time.monotonic()
+        known: dict[str, BuildState] = await client.known()
+        self._new.discard(server_id)
         async with self._runs._sm() as s:
             mine = (Build.server_id == server_id) & Build.status.in_(ACTIVE_BUILDS)
-            ids = list(await s.scalars(select(Build.id).where(or_(mine, Build.key.in_(list(known))) if known else mine)))
-            seen = set()
-            for build_id in ids:
-                b = await s.get(Build, build_id, populate_existing=True)
-                if b is None:
-                    continue
-                state = known.get(b.key)
-                seen.add(b.key)
-                try:
-                    if b.status == BuildStatus.DONE:
-                        await self._forget_there(server_id, b.key)
-                    elif b.id in self._giving:
-                        continue
-                    elif state is None:
-                        if b.status == BuildStatus.PREPARING:
-                            await self._again(s, b, "")  # it never got there
-                        else:
-                            await self._fault(s, b, "lost")
-                    elif b.server_id == server_id or await self._take_back(s, b, server_id, state):
-                        await self._went_on(s, b, client, state)
-                    else:
-                        await self._forget_there(server_id, b.key)
-                except RunnerError as exc:  # the project's runner or the server is away: with the next look
-                    await s.rollback()
-                    log.info("Build %s not followed: %s", build_id, exc)
-        for key in known.keys() - seen:  # of a project or a run that is gone
+            rows = (await s.execute(select(Build.id, Build.key).where(or_(mine, Build.key.in_(list(known))) if known else mine))).all()
+            await s.commit()
+            for build_id, key in rows:
+                async with self._lock(build_id):  # another server may have it too
+                    try:
+                        await self._compare_one(s, build_id, server_id, client, known.get(key), asked)
+                    except RunnerError as exc:  # the project's runner or the server is away: with the next look
+                        await s.rollback()
+                        log.info("Build %s not followed: %s", build_id, exc)
+        for key in known.keys() - {key for _, key in rows}:  # of a project or a repository that is gone
             await self._forget_there(server_id, key)
+
+    async def _compare_one(self, s: AsyncSession, build_id: int, server_id: int, client: Any, state: BuildState | None, asked: float) -> None:
+        b = await s.get(Build, build_id, populate_existing=True)
+        if b is None or b.id in self._giving or self._given.get(b.id, -1e9) >= asked:  # what the server said may be from before
+            return
+        if state is None:
+            if b.server_id != server_id or b.status not in ACTIVE_BUILDS:
+                return
+            if b.status == BuildStatus.PREPARING:
+                await self._again(s, b, "")  # it never got there
+            else:
+                await self._fault(s, b, "lost")
+        elif b.status == BuildStatus.DONE:
+            await self._forget_there(server_id, b.key)
+        elif b.server_id == server_id or await self._take_back(s, b, server_id, state):
+            await self._went_on(s, b, client, state)
+        else:
+            await self._forget_there(server_id, b.key)
 
     async def _take_back(self, s: AsyncSession, b: Build, server_id: int, state: BuildState) -> bool:
         """A server taken for lost is back and still has the build. Nobody has it yet, or this one is done first: its
@@ -625,10 +651,9 @@ class Builds:
         if b.server_id is not None:
             await self._forget_there(b.server_id, b.key)
         self._copied.pop(b.key, None)
-        b.server_id, b.server_name, b.reason = server_id, server.name, ""
-        b.status = BuildStatus.RUNNING if state.phase != "preparing" else BuildStatus.PREPARING
-        b.started_at = b.started_at or utcnow()
-        await s.commit()
+        status = BuildStatus.RUNNING if state.phase != "preparing" else BuildStatus.PREPARING
+        if not await self._set(s, b, Build.status != BuildStatus.DONE, server_id=server_id, server_name=server.name, reason="", status=status, started_at=b.started_at or utcnow()):
+            return False
         await self._tell(s, b)
         return True
 
@@ -655,14 +680,17 @@ class Builds:
 
     async def _began(self, s: AsyncSession, b: Build) -> None:
         """The command runs: from now on it takes time. A job of an agent counts from here too, not from the queue."""
-        b.status, b.started_at = BuildStatus.RUNNING, utcnow()
-        if b.reason not in AGAIN.values():
-            b.reason = ""
+        if not await self._set(s, b, Build.status == BuildStatus.PREPARING, status=BuildStatus.RUNNING, started_at=utcnow(), reason=b.reason if b.reason in AGAIN.values() else ""):
+            return
         await s.execute(update(Job).where(Job.runner_id == b.key, Job.status == JobStatus.RUNNING).values(created_at=b.started_at))
         await s.commit()
         await self._tell(s, b)
 
-    async def _follow_here(self, s: AsyncSession, project_id: int) -> None:
+    async def _follow_here(self, project_id: int) -> None:
+        async with self._runs._sm() as s:
+            await self._follow_on_runner(s, project_id)
+
+    async def _follow_on_runner(self, s: AsyncSession, project_id: int) -> None:
         q = select(Build).where(Build.project_id == project_id, Build.on_runner, Build.status.in_((BuildStatus.PREPARING, BuildStatus.RUNNING)))
         builds = [b for b in await s.scalars(q.execution_options(populate_existing=True)) if b.id not in self._giving]
         runner = self._runs.runners.of(project_id)
@@ -670,6 +698,13 @@ class Builds:
         states = await runner.job_status([b.key for b in builds if b.status == BuildStatus.RUNNING])
         for b in builds:
             state = states.get(b.key)
+            await s.refresh(b)
+            if b.status == BuildStatus.DONE or b.id in self._ending:
+                continue
+            if b.stop == build_service.CANCELLED:  # the app went down before that was through
+                await runner.stop_job(b.key)
+                await self._finish(s, b, "stopped", stop=b.stop, reason="Cancelled.")
+                continue
             if b.status == BuildStatus.PREPARING:
                 await self._again(s, b, "")
             elif state is None:  # the runner restarted: lost like any job of its own, and checked again by whoever waits
@@ -736,14 +771,22 @@ class Builds:
     # ------------------------------------------------------------------ how it goes on, or ends
 
     @staticmethod
-    def _back(b: Build, why: str) -> None:
-        b.status, b.server_id, b.server_name, b.started_at, b.on_runner, b.reason = BuildStatus.QUEUED, None, "", None, False, why
+    async def _set(s: AsyncSession, b: Build, only: Any, **values: Any) -> bool:
+        """Write to a build that may have moved on meanwhile (cancelled, its server removed). False: it has."""
+        done = await s.execute(update(Build).where(Build.id == b.id, only).values(**values))
+        await s.commit()
+        await s.refresh(b)
+        return bool(done.rowcount)
+
+    @staticmethod
+    def _queued(why: str) -> dict[str, Any]:
+        return {"status": BuildStatus.QUEUED, "server_id": None, "server_name": "", "started_at": None, "on_runner": False, "reason": why}
 
     async def _again(self, s: AsyncSession, b: Build, why: str) -> None:
         await s.commit()
         await self._new_log(b)
-        self._back(b, why)
-        await s.commit()
+        if not await self._set(s, b, Build.status != BuildStatus.DONE, **self._queued(why)):
+            return
         await self._tell(s, b)
         self.wake()
 
@@ -816,13 +859,11 @@ class Builds:
                 if stop != build_service.CANCELLED:
                     raise  # with the next look
         values = {"status": BuildStatus.DONE, "end": end, "exit_code": exit_code, "stop": stop, "finished_at": utcnow(), "reason": reason or (b.reason if b.reason in AGAIN.values() else "")}
-        won = await s.execute(update(Build).where(Build.id == b.id, Build.status != BuildStatus.DONE).values(**values))
-        await s.commit()
-        await s.refresh(b)
-        if not won.rowcount:
+        if not await self._set(s, b, Build.status != BuildStatus.DONE, **values):
             return False
         self._copied.pop(key, None)
         self._later.pop(b.id, None)
+        self._given.pop(b.id, None)
         for pair in [p for p in self._avoid if p[0] == b.id]:
             del self._avoid[pair]
         if server_id is not None:
@@ -840,11 +881,22 @@ class Builds:
             return
         await self._end_giving(build.id)
         await s.refresh(build)
+        self._ending.add(build.id)
+        try:
+            await self._cancel(s, build, by, tell_job)
+        finally:
+            self._ending.discard(build.id)
+
+    async def _cancel(self, s: AsyncSession, build: Build, by: str, tell_job: bool) -> None:
         if build.on_runner:
+            build.stop = build_service.CANCELLED  # what ends now is no result of the code (_follow_on_runner)
+            await s.commit()
             try:
                 # False: only the job that shows it was there, nothing ran yet
                 build.on_runner = await self._runs.runners.of(build.project_id).stop_job(build.key)
             except RunnerError as exc:
+                build.stop = ""
+                await s.commit()
                 raise ServiceError(f"Could not stop the build: {exc}") from exc
         await self._finish(s, build, "stopped", stop=build_service.CANCELLED, reason=f"Cancelled by {by}." if by else "Cancelled.", tell_job=tell_job)
 
