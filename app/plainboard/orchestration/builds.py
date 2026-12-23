@@ -75,6 +75,7 @@ COPY_ROUNDS = 8  # chunks of output copied per look and build
 CARRY_BYTES = 64 * 1024
 MAX_LOST = 2  # lost so often: then the project's runner
 TAIL_BYTES = 4000
+SIGN_BYTES = 128 * 1024  # of the output's end, looked through for a want of memory
 EXIT_CODES = {build_service.LIMIT: 124, build_service.CANCELLED: 130}
 
 AGAIN = {
@@ -398,7 +399,9 @@ class Builds:
                 return None
             raise
         async with self._runs._sm() as s:
-            memory, cpus, disk = await build_service.needs(s, repo.id, command)
+            servers = [x for x in await s.scalars(select(BuildServer)) if self._takes(project, x, kind)]
+            ready = [x for x in servers if self.servers.state(x)[0] == "connected"]
+            memory, cpus, disk = await build_service.needs(s, repo.id, command, max(map(build_service.memory_of, ready or servers), default=0))
             if kind == build_service.AGENT:
                 here = {**here, "log": state.log_path}
             build = Build(
@@ -506,6 +509,23 @@ class Builds:
             and (b.kind != build_service.AGENT or self.servers.takes_agents(server.id))
         )
 
+    def _takes(self, project: Project, server: BuildServer, kind: str) -> bool:
+        """Would it take the project's builds once it is there? Then its memory is some they can have."""
+        return (
+            server.enabled
+            and bool(server.machine)
+            and build_service.may_use(server, project)
+            and build_service.arch_ok(project, server)
+            and not build_service.broken(project, server)
+            and (kind != build_service.AGENT or not self.servers.connected(server.id) or self.servers.takes_agents(server.id))
+        )
+
+    async def _memory(self, s: AsyncSession, project: Project, b: Build) -> tuple[int, int]:
+        """What it had on its server, and the most any server can give it."""
+        servers = list(await s.scalars(select(BuildServer)))
+        had = min([b.memory_mb, *(build_service.memory_of(x) for x in servers if x.id == b.server_id)])
+        return had, max((build_service.memory_of(x) for x in servers if self._takes(project, x, b.kind)), default=0)
+
     def _soon(self, server: BuildServer) -> bool:
         """About to be there: it only just left (or the app only just started), or it tests itself after connecting."""
         state, problem = self.servers.state(server)
@@ -524,6 +544,12 @@ class Builds:
             why = "Waits for a build server: none is shared with this project."
         elif not fit:
             why = "Waits: the project's image or setup script fails on the build servers until one of them changes."
+        if had := b.fails.get("had"):  # only where it gets what it is to have now, or all there is
+            larger = [x for x in fit if self._takes(project, x, b.kind) and build_service.memory_of(x) > had]
+            enough = min(b.memory_mb, max(map(build_service.memory_of, larger), default=0))
+            if fit:
+                why = build_service.LARGER
+            fit = [x for x in larger if build_service.memory_of(x) >= enough]
         only_here = bool(b.fails.get("code") or b.fails.get("here"))
         falls_back = settings.fallback == "runner" or not settings.enabled or only_here
         return build_service.Waiting(
@@ -794,6 +820,8 @@ class Builds:
         complete = await self._copy(s, b, client, state)
         if state.end is None or not complete:
             return
+        if state.end == "exited" and state.exit_code and await self._short_of_memory(s, b, client, state):
+            return
         if state.end == "exited" and not self.agents.collected(b, b.server_id, state):
             return
         if state.started_at and state.finished_at:  # by its own clock, which may differ from this one
@@ -804,6 +832,21 @@ class Builds:
             await self._finish(s, b, "exited", state.exit_code if state.exit_code is not None else 1)
         else:
             await self._finish(s, b, "stopped", stop=b.stop or build_service.LIMIT, reason="Stopped at its time limit.")
+
+    async def _short_of_memory(self, s: AsyncSession, b: Build, client: Any, state: BuildState) -> bool:
+        """A tool gave up for want of memory and nothing was killed for it, as far as the server knows. True: it runs
+        again with more. After it had all there is, it is a failure of the code like any other."""
+        output = await client.output(b.key, max(state.output_bytes - SIGN_BYTES, 0), SIGN_BYTES)
+        had, most = await self._memory(s, await s.get(Project, b.project_id), b)
+        if not build_service.short_of_memory(output.decode(errors="replace"), state.exit_code or 0, state.peak_memory_mb, had):
+            return False
+        if had >= most:
+            b.fails = {k: v for k, v in b.fails.items() if k != "had"}  # memory was not it: the next one needs no more for it
+            return False
+        await s.commit()
+        await client.forget(b.key)  # has to reach it: a result that is still there would count (_take_back)
+        await self._fault(s, b, "memory", state)
+        return True
 
     async def _began(self, s: AsyncSession, b: Build) -> None:
         """The command runs: from now on it takes time. A job of an agent counts from here too, not from the queue."""
@@ -932,15 +975,15 @@ class Builds:
         if end == "access":  # on every server
             fails["code"] = True
         if end == "memory":
-            servers = [x for x in await s.scalars(select(BuildServer)) if build_service.may_use(x, project) and build_service.arch_ok(project, x)]
-            most = max((build_service.memory_of(x) for x in servers), default=0)
-            if fails[end] > 1 or b.memory_mb >= most:
+            had, most = await self._memory(s, project, b)
+            fails["had"] = max(had, int(b.fails.get("had") or 0))
+            b.memory_mb = build_service.more_memory(had, b.peak_memory_mb, most) if had < most else had
+            if had >= most:
                 if not falls_back:
                     b.fails = fails
                     await self._finish(s, b, "memory", reason=NO_MEMORY)
                     return
                 fails["runner"] = True
-            b.memory_mb = min(max(b.memory_mb * 2, int(b.peak_memory_mb * 1.5)), most or b.memory_mb * 2)
         if server is not None:
             if end == "disk":
                 b.disk_mb = max(b.disk_mb, state.disk_mb if state else 0)  # the next one makes that much room first

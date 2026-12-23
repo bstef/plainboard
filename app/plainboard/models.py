@@ -1746,7 +1746,7 @@ class Build(Base):
     given: Mapped[list[int] | None] = mapped_column(JSON)  # every server it was given to: only these may say anything about it
     on_runner: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # the last resort: the project's runner runs it
     attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    fails: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # BuildEnd of the machine -> how often
+    fails: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # BuildEnd of the machine -> how often; "had": the memory (MB) that was not enough
     reason: Mapped[str] = mapped_column(String(500), default="", server_default="")  # why it waits or ran again, for people
     memory_mb: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # what it is expected to need
     cpus: Mapped[float] = mapped_column(Float, default=0, server_default="0")
