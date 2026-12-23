@@ -77,6 +77,16 @@ class Docker:
     async def stop(self, container: str, grace: int) -> None:
         await self._ignoring({304, 404}, "POST", f"/containers/{container}/stop", {"t": grace}, timeout=grace + 60)
 
+    async def kill(self, container: str) -> None:
+        await self._ignoring({404, 409}, "POST", f"/containers/{container}/kill")
+
+    async def pause(self, container: str) -> None:
+        await self._ignoring({404, 409}, "POST", f"/containers/{container}/pause", timeout=10)
+
+    async def unpause(self, container: str) -> None:
+        """A stop does it as well."""
+        await self._ignoring({404, 409, 500}, "POST", f"/containers/{container}/unpause", timeout=10)  # 500: it is not paused
+
     async def remove(self, container: str) -> None:
         await self._ignoring({404, 409}, "DELETE", f"/containers/{container}", {"force": "true", "v": "true"}, timeout=600)
 

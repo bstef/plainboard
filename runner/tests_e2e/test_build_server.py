@@ -332,7 +332,7 @@ async def test_the_disk_limit_stops_the_build_that_grows(board):
         status = (await board.call("GET", "/status")).json()
         print(f"limit {used + 1.5:.1f} GB, used after the stop {status['disk_used_gb']} GB")
         assert state["end"] == "disk" and state["exit_code"] is None and used - 0.3 < status["disk_used_gb"] < used + 1.5
-        assert 1200 < state["disk_mb"] < 2500  # stopped soon after the limit
+        assert 1200 < state["disk_mb"] < 2000  # stopped soon after the limit
     assert (await board.reach(quiet))["exit_code"] == 0
     assert sh("sudo", "find", str(ROOT), "-name", "grow*") == ""
     await board.call("PUT", "/limits", json={"disk_free_gb": 1})

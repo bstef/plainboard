@@ -80,15 +80,22 @@ class Images:
     async def _prepare(self, project: int, environment: BuildEnvironment, tag: str, memory_mb: int) -> str:
         docker, base = self.engine.docker, environment.image or self.engine.own_image
         found = await docker.image(base)
-        pulled = False
+        pulled = ""
         if found is None:
             try:
-                await docker.pull(base)
+                pulled = await self.engine.pull(base)
             except DockerError as exc:
                 if exc.status in (400, 401, 403, 404) or any(s in str(exc).lower() for s in ("not found", "denied", "no matching manifest", "unauthorized", "invalid reference")):
                     raise SetupFailed(f"The image {base} can't be pulled: {exc}") from exc
                 raise
-            found, pulled = await docker.image(base), True
+            found = await docker.image(base)
+        try:
+            return await self._set_up(project, environment, tag, memory_mb, base, found, bool(pulled))
+        finally:
+            self.engine.space.end(pulled)  # counted with the prepared image now
+
+    async def _set_up(self, project: int, environment: BuildEnvironment, tag: str, memory_mb: int, base: str, found: dict | None, pulled: bool) -> str:
+        docker, space = self.engine.docker, self.engine.space
         labels = ((found or {}).get("Config") or {}).get("Labels") or {}
         if environment.image and "plainboard.builder" in labels:
             raise SetupFailed(f"The image {base} was prepared for a project and can't be used by name")
@@ -98,7 +105,7 @@ class Images:
             "setup",
             base,
             ["/bin/sh", "-c", SETUP, "setup", environment.setup_script or ":"],
-            self.engine.log_files(folder),
+            await asyncio.to_thread(self.engine.log_files, folder),
             memory_mb=memory_mb,
             network=True,
         )
@@ -117,13 +124,14 @@ class Images:
                     raise MemoryError("The setup script ran out of memory")
                 if ended.code:
                     raise SetupFailed(f"The setup script failed (exit code {ended.code})", _end_of(folder))
-                await docker.commit(container, *tag.split(":"))
+                with space.adding():
+                    await docker.commit(container, *tag.split(":"))
+                    space.used(f"image:{tag}")
+                    await space.measure_images()
             finally:
                 await docker.remove(container)
         finally:
-            await self.engine.space.discard(folder)
-        self.engine.space.used(f"image:{tag}")
-        await self.engine.space.measure_images()
+            await space.discard(folder)
         return tag
 
 
