@@ -1,0 +1,55 @@
+name: Build server
+
+# The builder with real Docker (runner/tests_e2e): only when something it consists of changes, or by hand.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - runner/plainboard_runner/builder/**
+      - runner/plainboard_runner/build_source.py
+      - runner/plainboard_runner/connect.py
+      - runner/plainboard_runner/selfupdate.py
+      - runner/tests_e2e/**
+      - runner/Dockerfile
+      - runner/launcher.py
+      - app/plainboard/orchestration/tunnel.py
+      - protocol/plainboard_protocol/builds.py
+      - protocol/plainboard_protocol/tunnel.py
+      - deploy/build-server-compose.yml
+      - .github/workflows/build-server.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-server-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  end-to-end:
+    name: Builds in real containers
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: docker/setup-buildx-action@v4
+      # Without the browser (700 MB no build uses), the other slow layers from what the last publish built.
+      - name: Build the runner's image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: runner/Dockerfile
+          build-args: PLAINBOARD_BROWSER=0
+          provenance: false
+          load: true
+          tags: thoenehannes/plainboard-runner:e2e
+          cache-from: type=gha,scope=plainboard-runner-amd64
+      - run: pip install ./protocol httpx websockets pytest pytest-asyncio pytest-timeout
+      - name: Run the builds
+        env:
+          RUNNER_TAG: e2e
+          PYTHONPATH: runner
+        run: python -m pytest -c /dev/null --rootdir . -p no:cacheprovider -v -s --timeout 240 -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=module runner/tests_e2e

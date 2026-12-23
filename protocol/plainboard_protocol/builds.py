@@ -130,5 +130,10 @@ class MirrorJobSpec(BaseModel):
     id: str = Field(pattern=BUILD_ID)
 
 
+class MirrorJobLength(BaseModel):
+    length: int  # bytes of output it has now
+
+
 class MirrorJobEnd(BaseModel):
     exit_code: int
+    hide: list[str] = Field(default_factory=list)  # secret values that must not show in the preview
