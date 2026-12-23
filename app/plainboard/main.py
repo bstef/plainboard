@@ -90,6 +90,7 @@ async def lifespan(app: FastAPI):
     dashboard_watcher.start()
     cleanup.start()  # also the retention of files, support messages and doc questions
     if not config.runnerless:
+        await runs.builds.start()
         job_watcher.start()
         landing.start()
         tidy.start()
@@ -117,6 +118,7 @@ async def lifespan(app: FastAPI):
         await landing.stop()
         await job_watcher.stop()
         await scheduler.stop()
+        await runs.builds.stop()
         await runs.stop()
         await runs.runners.aclose()
         await runner.aclose()

@@ -318,6 +318,11 @@ async def alive(session: AsyncSession, keys: Iterable[str]) -> set[str]:
     return set(await session.scalars(select(Build.key).where(Build.key.in_(keys), Build.status.in_(ACTIVE_BUILDS)))) if keys else set()
 
 
+def no_result(build: Build | None) -> bool:
+    """It is over and says nothing about the code: cancelled, over its time limit, or no machine could run it."""
+    return build is not None and build.status == BuildStatus.DONE and build.end != "exited"
+
+
 async def needs(session: AsyncSession, repository_id: int, command: str) -> tuple[int, float, int]:
     """Memory (MB), CPUs and disk (MB) this command will need here: from its last runs, else a default."""
     q = select(Build).where(Build.repository_id == repository_id, Build.command == command, Build.end == "exited", Build.on_runner.is_(False)).order_by(Build.id.desc()).limit(LAST_RUNS)
