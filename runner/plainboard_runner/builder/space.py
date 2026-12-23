@@ -51,6 +51,7 @@ class Space:
         self.holds: Counter[str] = Counter()
         self.pins: dict[str, float] = {}
         self.layers: dict[str, int] = {}  # running container -> bytes it wrote outside its mounts
+        self.own_image = ""
         self.own_image_bytes = 0
         self._free_then = 0  # free space at the last measurement
         self._saved = ""
@@ -133,10 +134,17 @@ class Space:
         await self.measure(keys)
 
     async def measure_images(self) -> None:
-        tags = {}
-        for image in await self.docker.images(f"plainboard.builder={self.instance}"):
+        """All sizes from one list: what Docker says about a single image can be its compressed size instead."""
+        images, tags = await self.docker.images(), {}
+        sizes_ = {name: int(i.get("Size") or 0) for i in images for name in (i.get("Id"), *(i.get("RepoTags") or []), *(i.get("RepoDigests") or []))}
+        self.own_image_bytes = sizes_.get(self.own_image, 0)
+        for image in images:
             labels = image.get("Labels") or {}
-            size = int(image.get("Size") or 0) - (0 if labels.get("plainboard.pulled") else int(labels.get("plainboard.base_bytes") or 0))
+            if labels.get("plainboard.builder") != self.instance:
+                continue
+            base = labels.get("plainboard.base") or ""
+            shared = 0 if labels.get("plainboard.pulled") else sizes_.get(base) or sizes_.get(f"{base}:latest") or 0
+            size = int(image.get("Size") or 0) - shared
             for tag in image.get("RepoTags") or []:
                 tags[tag] = {"bytes": max(0, size), "pulled": labels.get("plainboard.base") if labels.get("plainboard.pulled") else ""}
         for key in [k for k in self.units if k.startswith("image:") and k[6:] not in tags]:
@@ -210,7 +218,7 @@ class Space:
                 by_project[_project(key)] += unit["bytes"]
                 if unit["at"] > time.time() - ACTIVE_DAYS * 86400:
                     active.add(_project(key))
-            share = max(0, self.total_used() + self.room()) // 2 // max(1, len(active))  # of what it may use, not of what it uses
+            share = max(0, self.total_used() - self.own_image_bytes + self.room()) // 2 // max(1, len(active))  # of what may be used, not of what is
             waiting = []
             for key in self._candidates():
                 if freed >= wanted:

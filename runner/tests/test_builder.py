@@ -116,17 +116,18 @@ class FakeDocker:
         self.networks.discard(name)
 
     async def image(self, name: str) -> dict | None:
-        return {"Size": 0, "Config": {"Labels": {}}} if name == "sha256:own" else self.made_images.get(name)
+        return {"Config": {"Labels": {}}} if name == "sha256:own" else self.made_images.get(name)
 
-    async def images(self, label: str) -> list[dict]:
-        return [{"RepoTags": [tag], "Size": i["Size"], "Labels": i["Config"]["Labels"]} for tag, i in self.made_images.items()]
+    async def images(self) -> list[dict]:
+        made = [{"Id": tag, "RepoTags": [tag], "Size": 1010 * MB, "Labels": i["Config"]["Labels"]} for tag, i in self.made_images.items()]
+        return [{"Id": "sha256:own", "RepoTags": [], "Size": 1000 * MB, "Labels": None}, *made]
 
     async def pull(self, name: str) -> None:
         raise DockerError(404, "manifest unknown: not found")
 
     async def commit(self, container: str, repo: str, tag: str) -> None:
         self.committed.append(tag)
-        self.made_images[f"{repo}:{tag}"] = {"Size": 10 * MB, "Config": {"Labels": self.boxes[container]["spec"]["Labels"]}}
+        self.made_images[f"{repo}:{tag}"] = {"Config": {"Labels": self.boxes[container]["spec"]["Labels"]}}
 
     async def remove_image(self, name: str) -> None:
         self.made_images.pop(name, None)
@@ -320,6 +321,7 @@ async def test_an_image_is_prepared_once_and_its_failure_is_the_environments(ben
     builds = [await bench.start(sha, "true", slot=f"agent-{n}", environment=env) for n in range(2)]
     assert [(await bench.until(b)).exit_code for b in builds] == [0, 0]
     assert len(bench.docker.committed) == 1
+    assert [u["bytes"] for k, u in bench.engine.space.units.items() if k.startswith("image:")] == [10 * MB]  # without what it shares with PlainBoard's
     await bench.until(await bench.start(sha, "true", environment=env))
     assert len(bench.docker.committed) == 1
     broken = await bench.start(sha, "true", environment=BuildEnvironment(setup_script="echo no such package; exit 9"))
@@ -354,11 +356,11 @@ async def test_the_disk_limit_drops_unused_caches_first_and_then_stops_the_growi
 
     monkeypatch.setattr(bench.engine.space, "free", lambda: 1000 * GB - disk())
     bench.engine.space.rebase()
-    bench.engine.set_limits(BuilderLimits(disk_max_gb=60 * MB / GB, disk_free_gb=0))
+    bench.engine.set_limits(BuilderLimits(disk_max_gb=1060 * MB / GB, disk_free_gb=0))
     quiet = await bench.start(sha, "sleep 3; echo fine", 1, "agent-1")
     build = await bench.start(sha, "while :; do head -c 4000000 /dev/urandom >> out; sleep 0.05; done", 1, "agent-2")
     state = await bench.until(build)
-    assert state.end == "disk" and state.exit_code is None
+    assert state.end == "disk" and state.exit_code is None and state.disk_mb > 5
     assert not bench.slot(2, "agent-1").exists()  # unused for long: gone before any build was stopped
     assert not bench.slot(1, "agent-2").exists()
     assert (await bench.until(quiet)).exit_code == 0  # the other build goes on

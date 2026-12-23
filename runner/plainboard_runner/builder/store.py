@@ -42,7 +42,7 @@ class Store:
     def exists(self) -> bool:
         return (self.folder / "HEAD").exists()
 
-    async def _start(self, *args: str, env: dict[str, str] | None = None) -> asyncio.subprocess.Process:
+    async def _start(self, *args: str, env: dict[str, str] | None = None, feed: bool = True) -> asyncio.subprocess.Process:
         # Not subprocess's own ``user``: uvicorn's event loop (uvloop) does not know it.
         nobody = ["setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups", "--no-new-privs"] if config.AS_ROOT else []
         return await asyncio.create_subprocess_exec(
@@ -57,15 +57,15 @@ class Store:
                 "GIT_DIR": str(self.folder),
                 **(env or {}),
             },
-            stdin=asyncio.subprocess.PIPE,
+            stdin=asyncio.subprocess.PIPE if feed else asyncio.subprocess.DEVNULL,  # a pipe git never reads fails when it is closed (uvloop)
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )  # fmt: skip
 
-    async def _git(self, *args: str, stdin: str = "", env: dict[str, str] | None = None) -> str:
-        proc = await self._start(*args, env=env)
+    async def _git(self, *args: str, stdin: str | None = None, env: dict[str, str] | None = None) -> str:
+        proc = await self._start(*args, env=env, feed=stdin is not None)
         try:
-            out, err = await proc.communicate(stdin.encode())
+            out, err = await proc.communicate(None if stdin is None else stdin.encode())
         except asyncio.CancelledError:
             _kill(proc)
             raise
@@ -108,7 +108,7 @@ class Store:
         said = asyncio.gather(proc.stdout.read(), proc.stderr.read())
         taken = 0
         try:
-            with contextlib.suppress(ConnectionError):  # git gave up: it says why
+            with contextlib.suppress(ConnectionError, RuntimeError):  # git gave up (uvloop: its pipe is closed): it says why
                 async for chunk in chunks:
                     taken += len(chunk)
                     if taken > room:

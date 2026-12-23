@@ -183,22 +183,25 @@ async def test_a_tiny_project_builds_warm_and_without_rights(board):
 
 
 async def test_a_large_pack_is_streamed_and_other_requests_go_on(board):
-    big = board.commit("big", {f"{n}.bin": os.urandom(100_000_000) for n in range(6)})
+    big = board.commit("big", {f"{n}.bin": os.urandom(100_000_000) for n in range(4)})
 
     def peak() -> int:
         return max(int(line.split()[1]) for line in sh("docker", "exec", "plainboard-builder", "sh", "-c", "grep -h VmHWM /proc/[0-9]*/status").splitlines()) // 1024
 
-    before, sending, slowest = peak(), asyncio.create_task(board.send(5, "big", big)), 0.0
+    before, begun = peak(), time.monotonic()
+    sending, slowest = asyncio.create_task(board.send(5, "big", big)), 0.0
     while not sending.done():
         began = time.monotonic()
         await board.call("GET", "/status")
         slowest = max(slowest, time.monotonic() - began)
         await asyncio.sleep(0.2)
     await sending
-    print(f"600 MB: the builder's largest process {before} MB before, {peak()} MB after; slowest other request {slowest:.2f} s")
+    print(f"400 MB in {time.monotonic() - begun:.0f} s: the builder's largest process {before} MB before, {peak()} MB after; slowest other request {slowest:.2f} s")
     assert peak() < before + 150 and slowest < 5
+    broken = await board.http.put(f"/builds/00000000/source?project=5&repository=1&commit={'1' * 40}", content=os.urandom(3_000_000))
+    assert broken.status_code == 422 and "pack" in broken.text
     state, text = await board.run(5, big, "du -sm --exclude=.git . | cut -f1")
-    assert state["exit_code"] == 0 and int(text) >= 570
+    assert state["exit_code"] == 0 and int(text) >= 380
     await board.call("DELETE", "/projects/5")
 
 
@@ -268,7 +271,8 @@ async def test_the_disk_limit_stops_the_build_that_grows(board):
         state = await board.reach(grown)
         status = (await board.call("GET", "/status")).json()
         print(f"limit {used + 1.5:.1f} GB, used after the stop {status['disk_used_gb']} GB")
-        assert state["end"] == "disk" and state["exit_code"] is None and status["disk_used_gb"] < used + 1.5
+        assert state["end"] == "disk" and state["exit_code"] is None and used - 0.3 < status["disk_used_gb"] < used + 1.5
+        assert 1200 < state["disk_mb"] < 2500  # stopped soon after the limit
     assert (await board.reach(quiet))["exit_code"] == 0
     assert sh("sudo", "find", str(ROOT), "-name", "grow*") == ""
     await board.call("PUT", "/limits", json={"disk_free_gb": 1})

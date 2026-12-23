@@ -103,7 +103,7 @@ class Images:
             network=True,
         )
         spec["User"] = "0:0" if environment.image else f"{config.BUILD_UID}:{config.BUILD_UID}"
-        spec["Labels"] |= {"plainboard.base": base, "plainboard.base_bytes": str((found or {}).get("Size") or 0), "plainboard.pulled": "1" if pulled else ""}
+        spec["Labels"] |= {"plainboard.base": base, "plainboard.pulled": "1" if pulled else ""}
         # Its own container's root, as in the runner: it installs packages. Still not privileged.
         del spec["HostConfig"]["CapDrop"], spec["HostConfig"]["SecurityOpt"]
         try:

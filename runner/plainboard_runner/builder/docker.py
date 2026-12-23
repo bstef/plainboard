@@ -110,8 +110,8 @@ class Docker:
                 return None
             raise
 
-    async def images(self, label: str) -> list[dict]:
-        return await self._call("GET", "/images/json", {"filters": {"label": [label]}})
+    async def images(self) -> list[dict]:
+        return await self._call("GET", "/images/json")
 
     async def pull(self, name: str) -> None:
         params = {"fromImage": name}

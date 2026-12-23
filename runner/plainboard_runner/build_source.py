@@ -43,8 +43,9 @@ def clone(spec: BuildPackSpec) -> Path:
     return path
 
 
-async def _git(where: Path, *args: str, stdin: bytes = b"") -> bytes:
-    proc = await asyncio.create_subprocess_exec("git", *args, cwd=str(where), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+async def _git(where: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    # No pipe without input: git may have ended before it is closed, which uvicorn's event loop takes as an error.
+    proc = await asyncio.create_subprocess_exec("git", *args, cwd=str(where), stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     out, err = await proc.communicate(stdin)
     if proc.returncode:
         raise WorkspaceError(f"git {args[0]} failed: {err.decode(errors='replace').strip()[-500:]}")
@@ -87,7 +88,7 @@ async def pack(spec: BuildPackSpec) -> AsyncIterator[bytes]:
     except BaseException as exc:
         _kill(proc)
         errors.cancel()
-        if isinstance(exc, (TimeoutError, ConnectionError)):
+        if isinstance(exc, (TimeoutError, ConnectionError, RuntimeError)):
             raise WorkspaceError("git pack-objects did not begin") from exc
         raise
 

@@ -235,8 +235,8 @@ class Engine:
         own = await self.docker.inspect(own_container())
         if own is None:
             raise DockerError(0, "The builder does not find its own container in Docker: is it started with the compose file, and the socket this machine's Docker?")
-        self.own_image = own["Image"]
-        self.space.own_image_bytes = int(((await self.docker.image(self.own_image)) or {}).get("Size") or 0)
+        self.own_image = self.space.own_image = own["Image"]
+        await self.space.measure_images()
         return own
 
     async def test(self) -> None:
@@ -716,11 +716,12 @@ class Engine:
         keys = [*build.slots, f"{build.spec.project}/cache"]
         grew = 0
         if end == "disk" and build.base:  # what filled the disk goes at once, or the next build would be stopped for it
+            grew = sum(self.space.bytes_of(k) for k in build.slots)
             await asyncio.gather(*(self.space._drop(key) for key in build.slots if key in self.space.units))
             keys = keys[-1:]
         if build.base:
             whole = await self.space.measure(keys, timeout=5)
-            grew = max(0, sum(self.space.bytes_of(k) for k in keys) - sum(build.base.values())) + layer
+            grew = max(0, grew + sum(self.space.bytes_of(k) for k in keys) - sum(build.base.values())) + layer
             if not whole or self.space.lazy:
                 self._spawn(self.space.measure_later(keys))
         build.state = final.model_copy(update={"disk_mb": grew // MB})
