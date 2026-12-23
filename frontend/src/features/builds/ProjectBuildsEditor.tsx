@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
-import { qk, useBuildSettings, useMe, useSecrets } from "../../api/queries";
+import { qk, useBuildSettings, useMe, useMembers, useSecrets } from "../../api/queries";
 import type { ProjectBuildSettings, Secret } from "../../api/types";
 import { SaveRow } from "../../components/SettingsLayout";
 import { Button, Field, Input, Segmented, Spinner, Toggle } from "../../components/ui";
@@ -18,7 +18,9 @@ export function ProjectBuildsEditor({ projectId }: { projectId: number }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const { openSettings } = useShell();
-  const admin = !!useMe()?.is_admin;
+  const me = useMe();
+  const admin = !!me?.is_admin;
+  const members = useMembers(projectId).data;
   const data = useBuildSettings(projectId).data;
   const own = useSecrets(projectId).data ?? [];
   // The installation's secrets, which the project may get too: only admins can read their names.
@@ -32,6 +34,9 @@ export function ProjectBuildsEditor({ projectId }: { projectId: number }) {
   const manages = admin ? data.servers.length > 0 : usual.some((s) => s.owner_name);
   const saved: Form = { enabled: data.enabled, fallback: data.fallback, image: data.image, arm: data.arm, secrets: data.secrets, chosen_servers: foreign.filter((s) => s.chosen).map((s) => s.id) };
   const form: Form = { ...saved, ...draft };
+  form.chosen_servers = form.chosen_servers.filter((id) => foreign.some((s) => s.id === id)); // no longer shared since
+  // Only the person the project belongs to lets its code go to someone else's machine.
+  const mayChoose = admin || !!members?.some((m) => m.user_id === me?.id && m.project_owner);
   const set = (patch: Partial<Form>) => setDraft((d) => ({ ...d, ...patch }));
   const save = async () => {
     qc.setQueryData(qk.buildSettings(projectId), await api.put<ProjectBuildSettings>(`/projects/${projectId}/builds/settings`, form));
@@ -71,6 +76,7 @@ export function ProjectBuildsEditor({ projectId }: { projectId: number }) {
                   <div className="min-w-0 flex-1">
                     <Toggle
                       checked={form.chosen_servers.includes(s.id)}
+                      disabled={!mayChoose && !s.chosen}
                       onChange={(on) => set({ chosen_servers: on ? [...form.chosen_servers, s.id] : form.chosen_servers.filter((id) => id !== s.id) })}
                       label={
                         <span className="[overflow-wrap:anywhere]">
@@ -83,7 +89,10 @@ export function ProjectBuildsEditor({ projectId }: { projectId: number }) {
                 </li>
               ))}
             </ul>
-            <p className="text-fg-3">{t("projectBuilds.foreignHint")}</p>
+            <p className="text-fg-3">
+              {t("projectBuilds.foreignHint")}
+              {members && !mayChoose && ` ${t("projectBuilds.foreignOwnerOnly")}`}
+            </p>
           </div>
         )}
         {data.servers_reason && <p className="text-you-fg">{data.servers_reason}</p>}

@@ -398,7 +398,7 @@ export function SwitchTrack({ checked }: { checked: boolean }) {
 
 /** An on/off switch. An `onChange` that saves returns its promise: the switch flips at once, and flips back
  * with the error shown when the save fails (#188). */
-export function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => unknown; label: ReactNode }) {
+export function Toggle({ checked, onChange, label, disabled }: { checked: boolean; onChange: (v: boolean) => unknown; label: ReactNode; disabled?: boolean }) {
   const [shown, change] = useOptimistic(checked);
   const [error, setError] = useState<unknown>(null);
   const flip = () => {
@@ -407,8 +407,8 @@ export function Toggle({ checked, onChange, label }: { checked: boolean; onChang
   };
   return (
     <>
-      <label className="flex cursor-pointer items-center gap-2 select-none">
-        <button type="button" role="switch" aria-checked={shown} onClick={flip} className="flex shrink-0">
+      <label className={clsx("flex items-center gap-2 select-none", disabled ? "cursor-not-allowed" : "cursor-pointer")}>
+        <button type="button" role="switch" aria-checked={shown} disabled={disabled} onClick={flip} className="flex shrink-0 disabled:opacity-50">
           <SwitchTrack checked={shown} />
         </button>
         {/* Trim the text box to cap height and baseline so the letters, not the line box, are centred on the switch in every design's font. */}

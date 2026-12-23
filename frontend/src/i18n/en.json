@@ -2083,6 +2083,7 @@
     "none": "None yet. Add one of your own, or ask an admin to allow this project to use one.",
     "foreign": "Shared by other people",
     "foreignHint": "Switch one on, and this project's code and the secrets released for builds go to that person's machine.",
+    "foreignOwnerOnly": "Only the project's owner can switch one on.",
     "noneAdmin": "None yet. Add one, or allow this project to use it.",
     "manage": "Open build servers",
     "addServer": "Add a build server",

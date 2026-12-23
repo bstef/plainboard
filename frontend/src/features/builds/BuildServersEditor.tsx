@@ -260,7 +260,8 @@ const number = (value: string) => (value === "" ? null : Math.max(0, Number(valu
 function ServerFields({ draft, owner, onChange }: { draft: Draft; owner: Owner; onChange: (draft: Draft) => void }) {
   const { t } = useTranslation();
   const people = (useDirectory().data ?? []).filter((p) => p.id !== owner?.owner_id);
-  const projects = useProjects().data ?? [];
+  // One's own server goes to projects one works in.
+  const projects = (useProjects().data ?? []).filter((p) => !owner?.mine || p.role === "member" || p.role === "owner");
   const shares = owner ? SHARES : SHARES.filter((share) => share !== "private");
   const shareLabel = (share: BuildServerShare) => (share === "private" && !owner?.mine ? t("buildServers.shareOwner", { name: owner?.owner_name }) : t(`buildServers.share.${share}`));
   const shareHint = !owner
