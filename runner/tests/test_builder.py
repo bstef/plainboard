@@ -456,7 +456,8 @@ async def test_an_image_is_prepared_once_and_its_failure_is_the_environments(ben
     await bench.send(sha)
     env = BuildEnvironment(setup_script="echo installing; sleep 0.3")
     builds = [await bench.start(sha, "true", slot=f"agent-{n}", environment=env) for n in range(2)]
-    assert [(await bench.until(b)).exit_code for b in builds] == [0, 0]
+    ends = [await bench.until(b) for b in builds]
+    assert [e.exit_code for e in ends] == [0, 0], ends
     assert len(bench.docker.committed) == 1
     assert [u["bytes"] for k, u in bench.engine.space.units.items() if k.startswith("image:")] == [10 * MB]  # without what it shares with PlainBoard's
     await bench.until(await bench.start(sha, "true", environment=env))

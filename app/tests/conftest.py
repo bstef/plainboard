@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import gc
 import inspect
 import json
 import os
@@ -637,6 +638,14 @@ def pytest_collection_modifyitems(config, items) -> None:  # noqa: ANN001
     index, count = (int(part) for part in shard.split("/"))
     config.hook.pytest_deselected(items=[item for i, item in enumerate(items) if i % count != index - 1])
     items[:] = [item for i, item in enumerate(items) if i % count == index - 1]
+
+
+def pytest_collection_finish(session) -> None:  # noqa: ANN001
+    """Python's garbage collector took more than a tenth of the suite's time: it went through every module
+    imported until here again and again. These are left out now, and it looks less often."""
+    gc.collect()
+    gc.freeze()
+    gc.set_threshold(20_000, 20, 20)
 
 
 def pytest_configure(config) -> None:  # noqa: ANN001

@@ -27,30 +27,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # In two halves on machines of their own (runner/tests_e2e/conftest.py): a machine has one builder, and the
+  # tests about its disk and its restart allow no other test next to them.
   end-to-end:
-    name: Builds in real containers
+    name: Builds in real containers (${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - uses: docker/setup-buildx-action@v4
-      # Without the browser (700 MB no build uses), the other slow layers from what the last publish built.
+      # The slow layers from what the last publish built, the browser too: without it, everything after it
+      # would be built anew.
+      # By Docker itself, not by a builder in a container (setup-buildx-action), and uncompressed: packing the
+      # image, handing it over and unpacking it again took 35 s.
       - name: Build the runner's image
         uses: docker/build-push-action@v7
         with:
           context: .
           file: runner/Dockerfile
-          build-args: PLAINBOARD_BROWSER=0
           provenance: false
-          load: true
-          tags: thoenehannes/plainboard-runner:e2e
+          outputs: type=image,name=thoenehannes/plainboard-runner:e2e,compression=uncompressed,unpack=true
           cache-from: type=gha,scope=plainboard-runner-amd64
       - run: pip install ./protocol httpx websockets pytest pytest-asyncio pytest-timeout
       - name: Run the builds
         env:
           RUNNER_TAG: e2e
+          PLAINBOARD_TEST_SHARD: ${{ matrix.shard }}/2
           PYTHONPATH: runner
-        run: python -m pytest -c /dev/null --rootdir . -p no:cacheprovider -v -s --timeout 240 -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=module runner/tests_e2e
+        run: python -m pytest -c /dev/null --rootdir . -p no:cacheprovider -v -s --durations=0 --timeout 240 -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=module runner/tests_e2e
