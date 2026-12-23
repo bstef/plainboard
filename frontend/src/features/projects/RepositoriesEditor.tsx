@@ -15,6 +15,7 @@ export interface RepoDraft {
   check_command: string;
   quick_check_command: string;
   land_first: boolean;
+  check_interval_minutes: string; // land first: between the starts of two check runs; empty: none
   release_branch: string; // promoted to on request (#129); empty: none
   tidy_branches: boolean;
   check_target_minutes: string; // empty: no target
@@ -41,6 +42,7 @@ export const emptyRepo = (): RepoDraft => ({
   check_command: "",
   quick_check_command: "",
   land_first: false,
+  check_interval_minutes: "",
   release_branch: "",
   tidy_branches: true,
   check_target_minutes: "",
@@ -62,6 +64,7 @@ export const toDraft = (r: Repository): RepoDraft => ({
   check_command: r.check_command ?? "",
   quick_check_command: r.quick_check_command ?? "",
   land_first: r.land_first ?? false,
+  check_interval_minutes: r.check_interval_minutes ? String(r.check_interval_minutes) : "",
   release_branch: r.release_branch ?? "",
   tidy_branches: r.tidy_branches ?? true,
   check_target_minutes: r.check_target_seconds ? String(Math.round(r.check_target_seconds / 60)) : "",
@@ -85,6 +88,7 @@ export const toBody = (d: RepoDraft) => ({
   check_command: d.check_command.trim(),
   quick_check_command: d.quick_check_command.trim(),
   land_first: d.land_first,
+  check_interval_minutes: Math.min(1440, Math.max(0, Math.round(Number(d.check_interval_minutes) || 0))),
   release_branch: d.release_branch.trim(),
   tidy_branches: d.tidy_branches,
   check_target_seconds: Math.max(0, Math.round(Number(d.check_target_minutes) || 0)) * 60,
@@ -303,6 +307,11 @@ export function RepositoriesEditor({
                 ]}
               />
             </Field>
+            {editing.land_first && (
+              <Field label={t("projects.repoCheckInterval")} hint={t("projects.repoCheckIntervalHint")}>
+                <Input type="number" min={0} max={1440} placeholder="0" className="w-28" value={editing.check_interval_minutes} onChange={(e) => setEditing({ ...editing, check_interval_minutes: e.target.value })} />
+              </Field>
+            )}
             <Field label={t("projects.repoRelease")} hint={t("projects.repoReleaseHint")}>
               <Input placeholder="main" value={editing.release_branch} onChange={(e) => setEditing({ ...editing, release_branch: e.target.value })} className="w-60 max-w-full font-mono" />
             </Field>

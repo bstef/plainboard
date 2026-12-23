@@ -22,7 +22,10 @@ A repository that lands first (``repository.land_first``) does it the other way 
 ready is merged into the base branch at once, and the checks run on the base branch afterwards,
 once for everything that landed. Their result takes nothing back. If they fail, one agent repairs
 the base branch on a branch of its own, which lands like any other. The next batch lands when the
-checks of the last one are over, so a check run is never replaced by a newer push. A repair that
+checks of the last one are over, so a check run is never replaced by a newer push. With a minimum
+interval between check runs (``repository.check_interval_minutes``, check command only) the run waits as a
+train of its own (``TrainStatus.WAITING``) while branches go on landing and join it; it then checks the newest
+base branch (``_start_waiting``). A red base branch and its repairs do not wait. A repair that
 someone cancelled is not ordered again for a few batches: they have it in hand. While the base
 branch is red, only its repair lands (PlainBoard's, or one the manager ordered as such): the other
 finished branches wait, at most ``RED_HOLD_SECONDS`` from the first red check run. Agents wait for
@@ -229,7 +232,7 @@ class LandingWatcher:
         self._due = {r: due for r, due in self._due.items() if r in self._looks}
         async with self._sm() as s:
             waiting = await s.scalars(select(Landing.repository_id).where(Landing.status.in_(landing_service.ACTIVE)))
-            running = await s.scalars(select(Train.repository_id).where(Train.status.in_(landing_service.RUNNING_TRAINS)))
+            running = await s.scalars(select(Train.repository_id).where(Train.status.in_((TrainStatus.WAITING, *landing_service.RUNNING_TRAINS))))
             busy = {*waiting, *running}
             repositories = list(await s.scalars(select(Repository.id).order_by(Repository.id)))
         looks = []
@@ -345,6 +348,9 @@ class LandingWatcher:
             return  # paused (everything, or this project): the train on its way is watched to its end, no new one leaves
         if not self._runs.runners.accepts(project.id):
             return  # its runner is about to restart for its self-update: a check run started now would be cut
+        waiting = await landing_service.waiting_run(s, repo.id)
+        if waiting is not None and await self._start_waiting(s, r, waiting, now):
+            return
         await self._depart(s, r, now)
 
     # ------------------------------------------------------------------ a train on its way
@@ -890,9 +896,17 @@ class LandingWatcher:
                 s, r, f"Not landed in {r.repo.name}: {listing} could not be pushed to {result.base}: {truncate(pushed.detail, 300)} Fix the cause, then hand them over again with merge_when_green."
             )
             return True
-        job_id = await self._start_command(r, r.repo.check_command, train.head_sha if train.mode == QUICK else "") if r.mode == landing_service.COMMAND else None
+        # What landed since the last check run and still waits for the next one is checked with this.
+        earlier = await landing_service.waiting_run(s, r.repo.id)
+        before = list(await s.scalars(select(Landing).where(Landing.train_id == earlier.id))) if earlier else []
+        due = await landing_service.check_due(s, r.repo, {m.assignment_id for m in (*landed, *before)})
+        waits = due is not None and due > self._started(now)
+        await s.commit()
+        job_id = await self._start_command(r, r.repo.check_command, train.head_sha if train.mode == QUICK else "") if r.mode == landing_service.COMMAND and not waits else None
         now = self._started(now)
         train.direct, train.mode, train.created_at, train.job_id = True, r.mode or landing_service.UNCHECKED, now, job_id
+        if waits:
+            train.status = TrainStatus.WAITING
         if r.mode is None:
             train.status, train.finished_at = TrainStatus.LANDED, now  # nothing checks this repository
         s.add(train)
@@ -900,6 +914,11 @@ class LandingWatcher:
         for landing in landed:
             landing.status, landing.train_id, landing.head_sha, landing.merged_at, landing.group_no = LandingStatus.MERGED, train.id, result.merged[landing.branch], now, None
             landing.conflict_at, landing.conflict_files = None, []
+        if earlier is not None:
+            for landing in before:
+                landing.train_id = train.id
+            train.size += earlier.size
+            await s.delete(earlier)
         r.repo.tidied_at = None  # the branch tidy looks again (orchestration/tidy.py)
         await s.commit()
         timing_service.forget_cache()
@@ -912,9 +931,34 @@ class LandingWatcher:
             if ticket := await self._ticket(s, landing):
                 await board_service.add_comment(s, ticket, f"Branch {landing.branch} is on {result.base}.", author_kind="system")
         listing = "; ".join([await label(s, m) for m in landed])
-        checks = "This repository has no checks." if r.mode is None else f"Its checks run on {result.base} now, once for all of this; PlainBoard has a failure repaired."
+        when = f"in {timing_service.duration((due - now).total_seconds())} (at most one check run every {r.repo.check_interval_minutes} min), once for everything landed by then" if waits else "now, once for all of this"
+        checks = "This repository has no checks." if r.mode is None else f"Its checks run on {result.base} {when}; PlainBoard has a failure repaired."
         await self._landing_update(s, r, landed, f"Landed on {result.base} in {r.repo.name}: {listing}. {checks}")
-        return r.mode is None
+        return r.mode is None or waits
+
+    async def _start_waiting(self, s: AsyncSession, r: Repo, train: Train, now: datetime) -> bool:
+        """The check run that waits for the repository's minimum interval: started once it is due, on the base
+        branch as it is then. True if it was."""
+        if r.mode != landing_service.COMMAND or not r.repo.land_first:  # changed meanwhile: what is checked next has all of it
+            train.status, train.finished_at = TrainStatus.ABORTED, now
+            await s.commit()
+            return False
+        due = await landing_service.waiting_due(s, r.repo, train)
+        if due is not None and due > now:
+            if self.quick > 0:
+                self._due[r.repo.id] = due
+            return False
+        await s.commit()  # nothing of the database is held while git runs (see _depart)
+        # A train without branches: the runner's clone at the newest base branch, whatever was merged there since.
+        spec = TrainSpec(credentials=r.credentials, key=r.key, remote=r.remote, base=train.base, branch=train.branch, members=[])
+        result = await self._runs.runners.of(r.repo.project_id).assemble_train(spec)
+        job_id = await self._start_command(r, r.repo.check_command)
+        now = self._started(now)
+        train.status, train.head_sha, train.job_id, train.created_at = TrainStatus.CHECKING, result.head_sha, job_id, now
+        await s.commit()
+        await self._again(s, r, train, now)
+        await flow_log.record(s, r.project.id, "base.check_started", train_id=train.id, branches=train.size, interval_minutes=r.repo.check_interval_minutes)
+        return True
 
     async def _hold(self, s: AsyncSession, r: Repo, waiting: list[Landing], now: datetime) -> list[Landing]:
         """The base branch is red: only what repairs it lands. The next check run then says whether the
@@ -947,6 +991,8 @@ class LandingWatcher:
         running = await landing_service.running_train(s, r.repo.id, direct=None if r.repo.land_first else True)
         if running is not None and r.repo.land_first:
             return  # a batch that landed first is being checked: its checks are those of the head
+        if await landing_service.waiting_run(s, r.repo.id) is not None:
+            return  # its check run takes the head as it is then
         base = r.repo.default_branch or await s.scalar(select(Train.base).where(Train.repository_id == r.repo.id, Train.base != "").order_by(Train.id.desc()).limit(1))
         if not base:
             return  # nothing landed yet, and no base branch is named: once a train ran, it is known

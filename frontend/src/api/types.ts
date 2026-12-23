@@ -159,6 +159,7 @@ export interface Repository {
   check_command: string;
   quick_check_command: string;
   land_first: boolean;
+  check_interval_minutes: number;
   /** The branch the base branch is promoted to on request (#129); empty: no promotion step. */
   release_branch: string;
   check_target_seconds?: number;
@@ -1181,6 +1182,8 @@ export interface FlowRepo {
   base: string;
   /** Branches land before their checks (a development branch). */
   land_first: boolean;
+  /** At least this long between the starts of two check runs of the base branch; 0: none. */
+  check_interval_minutes: number;
   /** The median of the last check runs that landed; null until there is one. */
   typical_check_seconds: number | null;
   check_target_seconds: number;
@@ -1230,12 +1233,14 @@ export interface FlowBranch {
 export interface FlowTrain {
   id: number;
   repository_id: number;
-  status: "checking" | "blocked" | "landed" | "failed" | "aborted";
+  status: "waiting" | "checking" | "blocked" | "landed" | "failed" | "aborted";
   /** Its branches landed first; the checks look at the base branch afterwards. */
   direct: boolean;
   /** Branches on it; 0: a look at the base branch. */
   size: number;
   started_at: string;
+  /** Waiting for the minimum interval between check runs: when it may start; null: next. */
+  starts_at: string | null;
   finished_at: string | null;
   check_seconds: number;
   failed_checks: string[];

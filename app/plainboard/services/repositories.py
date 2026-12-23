@@ -111,7 +111,7 @@ async def create(session: AsyncSession, project_id: int, data: RepositoryCreate)
     name = validate_name((data.name or name_from_url(url)).strip())
     await check_unique(session, project_id, name)
     repo = Repository(
-        project_id=project_id, name=name, url=url, default_branch=data.default_branch or None, description=data.description, check_command=data.check_command.strip(), quick_check_command=data.quick_check_command.strip(), land_first=data.land_first, release_branch=data.release_branch.strip(), tidy_branches=data.tidy_branches, check_target_seconds=data.check_target_seconds, auth=data.auth
+        project_id=project_id, name=name, url=url, default_branch=data.default_branch or None, description=data.description, check_command=data.check_command.strip(), quick_check_command=data.quick_check_command.strip(), land_first=data.land_first, check_interval_minutes=data.check_interval_minutes, release_branch=data.release_branch.strip(), tidy_branches=data.tidy_branches, check_target_seconds=data.check_target_seconds, auth=data.auth
     )
     _apply_access(repo, token=data.token, token_user=data.token_user, ssh_private_key=data.ssh_private_key, new_ssh_key=False)
     session.add(repo)

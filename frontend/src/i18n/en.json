@@ -425,6 +425,8 @@
     "repoNameChangeHint": "The folder agents find it in. A new name renames it in place in every workspace on the runner (nothing is cloned again); only while nothing of the project runs.",
     "repoDescription": "What is in it",
     "repoDescriptionHint": "One line. Helps the manager give the right work to the right agent.",
+    "repoCheckInterval": "Minimum interval between check runs (minutes)",
+    "repoCheckIntervalHint": "At least this long between the starts of two runs of the check command on the base branch. What is merged meanwhile is checked together by the next run. While the base branch fails, for its repair and for a promotion, checks start at once. 0 or empty: no interval. Checks that GitHub starts by itself with each push do not wait.",
     "repoLanding": "Finished work",
     "repoTidy": "Remove branches that are fully on the base branch",
     "repoTidyHint": "Every hour and after each landing, PlainBoard deletes the branches whose content is all on the base branch already, also when they were squashed, rebased or landed inside another branch. Anything not proven to be there stays, and so do the base and default branch, protected branches, branches of open pull requests, what PlainBoard has in flight, and anything with a commit younger than an hour. The manager is told each deleted branch with its commit, so it can be restored; old branches with unmerged work are only named to it.",
@@ -2244,6 +2246,9 @@
     "branches_one": "{{count}} branch",
     "branches_other": "{{count}} branches",
     "blocked": "Checks passed, but it could not be merged",
+    "waits": "Landed. The check run waits on purpose: at most one every {{count}} min.",
+    "startsAt": "Starts {{time}}",
+    "startsNext": "Starts next",
     "repairedGroup": "Repaired branches, checked again together",
     "landFirstIdle": "Lands first, the base branch is checked afterwards",
     "noTrain": "No train is running",
@@ -2305,6 +2310,7 @@
     "side": {
       "title": "Landing",
       "quiet": "Nothing on its way",
+      "startsAt": "at {{time}}",
       "waiting": "{{count}} handed over",
       "repairing": "{{count}} being repaired"
     },

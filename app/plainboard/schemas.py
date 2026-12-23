@@ -151,6 +151,7 @@ class RepositoryCreate(BaseModel):
     check_command: str = Field(default="", max_length=2000)  # decides whether finished branches may land
     quick_check_command: str = Field(default="", max_length=2000)  # run on a branch when it is handed over
     land_first: bool = False  # merge finished branches at once, check the base branch afterwards
+    check_interval_minutes: int = Field(default=0, ge=0, le=1440)  # land_first: at least this long between the starts of two check runs; 0: none
     release_branch: str = Field(default="", max_length=200, pattern=r"^[^\s~^:?*\[\\]*$")  # promoted to on request (#129); empty: none
     tidy_branches: bool = True  # remove branches whose content is all on the base branch (orchestration/tidy.py)
     check_target_seconds: int = Field(default=0, ge=0, le=7 * 86400)  # how long a check run should take; 0: no target
@@ -189,6 +190,7 @@ class RepositoryUpdate(BaseModel):
     check_command: str | None = Field(default=None, max_length=2000)
     quick_check_command: str | None = Field(default=None, max_length=2000)
     land_first: bool | None = None
+    check_interval_minutes: int | None = Field(default=None, ge=0, le=1440)  # 0: no interval
     release_branch: str | None = Field(default=None, max_length=200, pattern=r"^[^\s~^:?*\[\\]*$")  # "": no promotion step
     tidy_branches: bool | None = None
     check_target_seconds: int | None = Field(default=None, ge=0, le=7 * 86400)  # 0: no target
@@ -523,6 +525,7 @@ class RepositoryOut(ORM):
     check_command: str = ""
     quick_check_command: str = ""
     land_first: bool = False
+    check_interval_minutes: int = 0
     release_branch: str = ""
     tidy_branches: bool = True
     check_target_seconds: int = 0
@@ -1863,6 +1866,7 @@ class FlowRepo(BaseModel):
     name: str
     base: str  # the base branch
     land_first: bool  # branches land before their checks (a development branch)
+    check_interval_minutes: int = 0  # at least this long between the starts of two check runs of the base branch
     typical_check_seconds: int | None  # the median of the last check runs that landed; None until there is one
     check_target_seconds: int
     red: bool  # the base branch fails its checks
@@ -1912,10 +1916,11 @@ class FlowBranch(BaseModel):
 class FlowTrain(BaseModel):
     id: int
     repository_id: int
-    status: Literal["checking", "blocked", "landed", "failed", "aborted"]
+    status: Literal["waiting", "checking", "blocked", "landed", "failed", "aborted"]
     direct: bool  # its branches landed first, the checks look at the base branch afterwards
     size: int  # branches on it; 0: a look at the base branch
     started_at: UTCDateTime
+    starts_at: UTCDateTime | None = None  # waiting: when its check run may start (the minimum interval); None: next
     finished_at: UTCDateTime | None
     check_seconds: int
     failed_checks: list[str] = Field(default_factory=list)
