@@ -8,6 +8,7 @@ import { Badge, Button, EmptyState, PageHead, Segmented, Spinner } from "../../c
 import { formatDateTime } from "../../lib/format";
 import { useSince } from "../../lib/time";
 import { useShell } from "../layout/shell-context";
+import { BuildsList } from "../builds/BuildsList";
 import { clock, elapsedOf, ms, startOf, typicalOf, useFlowModel, waits, type FlowModel } from "./flow";
 import { Branch, Held, Mark, Progress, Who } from "./parts";
 import { PromoteButton, PromotionLine } from "./Promote";
@@ -232,6 +233,8 @@ export function FlowView() {
             </div>
           );
         })}
+
+        <BuildsList />
 
         <div className="px-4 pb-8">
           <div className="rule-b flex min-h-9 flex-wrap items-center gap-2 pb-1">

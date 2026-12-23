@@ -1104,6 +1104,83 @@ export interface RunnerCreated {
   compose: string;
 }
 
+export type BuildServerState = "connected" | "away" | "draining" | "testing" | "paused";
+export type BuildServerShare = "all" | "people" | "projects";
+
+/** What a build server may use at most; null: the whole machine. */
+export interface BuildServerLimits {
+  cpus: number | null;
+  memory_mb: number | null;
+  disk_max_gb: number | null;
+  disk_free_gb: number;
+}
+
+/** A server that only runs builds and check runs. */
+export interface BuildServer {
+  id: number;
+  name: string;
+  state: BuildServerState;
+  state_detail: string;
+  /** false: it takes nothing new. */
+  enabled: boolean;
+  connected: boolean;
+  last_seen_at: string | null;
+  version: string;
+  arch: string;
+  cpus: number;
+  memory_mb: number;
+  disk_total_gb: number;
+  /** Everything PlainBoard put there. */
+  disk_used_gb: number;
+  disk_free_gb: number;
+  limits: BuildServerLimits;
+  share: BuildServerShare;
+  user_ids: number[];
+  project_ids: number[];
+  running: number;
+  waiting: number;
+}
+
+export interface BuildServerCreated {
+  server: BuildServer;
+  token: string;
+  compose: string;
+}
+
+export interface ProjectBuildSettings {
+  enabled: boolean;
+  /** Without a usable server: build on the project's runner, or wait. */
+  fallback: "runner" | "wait";
+  image: string;
+  arm: boolean;
+  /** Names of the secrets builds get. */
+  secrets: string[];
+  servers: { id: number; name: string; state: BuildServerState }[];
+  /** Why none of them can be used; empty: nothing is in the way. */
+  servers_reason?: string;
+}
+
+export interface Build {
+  id: number;
+  kind: "repair" | "check" | "promotion" | "quick_check";
+  status: "queued" | "preparing" | "running" | "done";
+  /** Only `exited` says something about the code. */
+  end: "exited" | "stopped" | "lost" | "disk" | "memory" | "environment" | null;
+  exit_code: number | null;
+  command: string;
+  repository: string;
+  agent: string | null;
+  ticket_number: number | null;
+  /** null: the project's runner. */
+  server: string | null;
+  attempts: number;
+  /** Why it waits or ran again. */
+  reason: string;
+  queued_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
 /** Work in the project's workspaces on its current runner that is on no remote: it stays behind on a move. */
 export interface ProjectUnpushed {
   runner: string;
