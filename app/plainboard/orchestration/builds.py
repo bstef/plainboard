@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 
 from plainboard_protocol import JobState, TrainCheckSpec
-from plainboard_protocol.builds import NAME, SHA, BuildEnvironment, BuilderLimits, BuildHeadsSpec, BuildPackSpec, BuildSource, BuildSpec, BuildState
+from plainboard_protocol.builds import MAX_OBJECTS, NAME, SHA, BuildCode, BuildEnvironment, BuilderLimits, BuildHeadsSpec, BuildPackSpec, BuildPlace, BuildSource, BuildSpec, BuildState
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -73,6 +73,7 @@ AGAIN = {
     "disk": "Runs again: the build server had no room left on its disk.",
     "memory": "Runs again with more memory: it was not enough.",
     "environment": "Runs again elsewhere: the project's image or setup script failed on the build server.",
+    "access": "Runs again on the project's runner: git asked for a sign-in, which a build server does not have.",
 }
 NO_MEMORY = "It needs more memory than any build server has."
 
@@ -516,20 +517,25 @@ class Builds:
                 memory_mb=max(min(b.memory_mb, build_service.memory_of(server)), 256), disk_mb=b.disk_mb, seconds=b.seconds,
                 cpus=(server.limits or {}).get("cpus"),
             )  # fmt: skip
-            sources, failed = list(b.sources), bool(b.fails.get("pack"))
+            places, failed, detached = list(b.sources), bool(b.fails.get("pack")), bool(b.here.get("clean_head"))
         client = self.servers.client(server_id)
         started = False
         try:
-            for source in sources:
-                await self._send_code(client, spec, source)
+            for n, place in enumerate(places):
+                spec.sources[n], problem = await self._describe(spec.project, place, detached)
+                if problem:
+                    await self._not_given(build_id, server_id, f"Runs on the project's runner. A build server can't have its code: {problem}."[:500], code=True)
+                    return
+            for source, place in zip(spec.sources, places, strict=True):
+                await self._send_code(client, spec, source, place)
             started = True
             try:
                 await client.start(spec)
             except BuilderRefused as exc:
                 if exc.status != 409:
                     raise
-                for source in sources:  # cleaned up there meanwhile
-                    await self._send_code(client, spec, source)
+                for source, place in zip(spec.sources, places, strict=True):  # cleaned up there meanwhile
+                    await self._send_code(client, spec, source, place)
                 await client.start(spec)
         except RunnerRefused as exc:  # the runner has not got that commit: there the command says so itself, as ever
             log.warning("Build %s: its code could not be packed: %s", build_id, exc)
@@ -546,22 +552,44 @@ class Builds:
                 await self._not_given(build_id, None)
             # else it may run there: the next look at that server tells (_follow)
 
-    async def _send_code(self, client: Any, spec: BuildSpec, source: dict[str, Any]) -> None:
-        commit, repository = source["commit"], source["repository"]
-        have = (await client.heads(BuildHeadsSpec(project=spec.project, repository=repository, commits=[commit]))).have
-        if commit in have:
-            return
-        runner = self._runs.runners.of(spec.project)
-        where = {k: source[k] for k in ("train", "workspace") if source.get(k)}
-        for known in ([have] if not have else [have, []]):  # a pack that did not fit what the server has: all of it
-            pack = BuildPackSpec(commit=commit, have=known[:500], folder=source["folder"] if "workspace" in where else None, **where)
-            try:
-                async with runner.pack_build(pack) as chunks:
-                    await client.put_source(spec.id, spec.project, repository, commit, chunks)
-                return
-            except BuilderRefused as exc:
-                if exc.status != 422 or not known:
-                    raise
+    @staticmethod
+    def _place(place: dict[str, Any]) -> dict[str, Any]:
+        """Where the project's runner has the code (``BuildPlace``)."""
+        where = {k: place[k] for k in ("train", "workspace") if place.get(k)}
+        return {"commit": place["commit"], "folder": place["folder"] if "workspace" in where else None, **where}
+
+    async def _describe(self, project_id: int, place: dict[str, Any], detached: bool) -> tuple[BuildSource, str]:
+        """The source as the project's runner has it, with branches, tags and submodules; or why no server can have it."""
+        found = await self._runs.runners.of(project_id).describe_build(BuildPlace(**self._place(place)))
+        if detached:  # the runner would leave the branch before the check (TrainCheckSpec.clean_head)
+            found.branch = ""
+        return BuildSource(repository=place["repository"], folder=place["folder"], **found.model_dump(exclude={"problem"})), found.problem
+
+    async def _send_code(self, client: Any, spec: BuildSpec, source: BuildSource, place: dict[str, Any]) -> None:
+        """What the server lacks of the commit, of what the refs point at and of the submodules."""
+
+        async def ask(objects: list[str], submodule: str = "") -> list[str]:
+            return (await client.heads(BuildHeadsSpec(project=spec.project, repository=source.repository, commits=objects, submodule=submodule))).have
+
+        codes: list[tuple[str, BuildCode]] = [("", source), *((x.path, x) for x in source.submodules)]
+        there = await ask(list(dict.fromkeys(x for _, code in codes for x in code.wanted())))
+        have, runner = set(there), self._runs.runners.of(spec.project)
+        for submodule, code in codes:
+            wanted = code.wanted()
+            missing = [x for x in wanted if x not in have]
+            if not missing:
+                continue
+            base = [*(x for x in wanted if x in have), *await ask([], submodule)] if submodule else there
+            for known in ([base] if not base else [base, []]):  # a pack that did not fit what the server has: all of it
+                pack = BuildPackSpec(**{**self._place(place), "commit": code.commit}, have=known[:MAX_OBJECTS], more=missing if known else wanted, submodule=submodule or None)
+                try:
+                    async with runner.pack_build(pack) as chunks:
+                        await client.put_source(spec.id, spec.project, source.repository, code.commit, chunks, submodule)
+                    break
+                except BuilderRefused as exc:
+                    if exc.status != 422 or not known:
+                        raise
+            have.update(wanted)
 
     async def _run_here(self, build_id: int) -> None:
         """The last resort: the project's runner runs it as it did before there were build servers. The real job takes
@@ -804,6 +832,8 @@ class Builds:
         b.peak_memory_mb = max(b.peak_memory_mb, state.peak_memory_mb if state else 0)
         if end == "lost" and fails[end] >= MAX_LOST:
             fails["runner"] = True
+        if end == "access":  # on every server
+            fails["code"] = True
         if end == "memory":
             servers = [x for x in await s.scalars(select(BuildServer)) if build_service.may_use(x, project) and build_service.arch_ok(project, x)]
             most = max((build_service.memory_of(x) for x in servers), default=0)

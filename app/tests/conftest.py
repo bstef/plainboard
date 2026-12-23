@@ -121,6 +121,7 @@ class FakeRunner:
         self.mirrors: dict[str, bytes] = {}  # jobs that only show a build -> their log
         self.packs: list = []
         self.pack_error = ""
+        self.build_code: dict = {}  # BuildDescription: what the clone has beside the commit
         self.outputs: dict[str, str] = {}  # job id -> its output (job_output)
         self.scripts: dict[str, tuple[int, str]] = {}  # a dashboard script -> its exit code and stdout: its job ends at once
         self.strays: list = []  # Leftover: what agents left running outside their jobs; ``leftovers`` with stop takes them away
@@ -302,6 +303,12 @@ class FakeRunner:
             raise RunnerRefused("unknown job", 404)
         tail = self.mirrors[key].decode()[-1000:]
         self.jobs[key] = self.jobs[key].model_copy(update={"running": False, "exit_code": exit_code, "tail": tail, "preview": tail})
+
+    async def describe_build(self, spec):
+        from plainboard_protocol.builds import BuildDescription
+
+        self.database_free("describe_build")
+        return BuildDescription(commit=spec.commit, **self.build_code)
 
     @contextlib.asynccontextmanager
     async def pack_build(self, spec):

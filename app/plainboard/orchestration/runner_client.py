@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 
 import httpx
 from plainboard_protocol import FolderMoves, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, ProjectFiles, TidyResult, TidySpec, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CompletionResult, CompletionSpec, Credentials, DeleteSpec, JobPort, JobSpec, JobState, LeftoverResult, LeftoverSpec, JobTiming, LimitsEvent, MachineUsage, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, PullRequestCheck, PullRequestState, RepoSpec, RunEvent, RunSpec, SkillFetch, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamState, parse_event
-from plainboard_protocol.builds import BuildPackSpec
+from plainboard_protocol.builds import BuildDescription, BuildPackSpec, BuildPlace
 
 from ..services.errors import ServiceError
 
@@ -181,6 +181,10 @@ class RunnerClient:
         if resp.status_code >= 400:
             raise RunnerRefused(resp.text[:500], resp.status_code)
         return resp
+
+    async def describe_build(self, spec: BuildPlace) -> BuildDescription:
+        """What a build of this commit has to find beside its files: branches, tags, submodules."""
+        return BuildDescription.model_validate((await self._build("POST", "/builds/describe", json=spec.model_dump(mode="json"), timeout=httpx.Timeout(300, connect=10))).json())
 
     @asynccontextmanager
     async def pack_build(self, spec: BuildPackSpec) -> AsyncIterator[AsyncIterator[bytes]]:

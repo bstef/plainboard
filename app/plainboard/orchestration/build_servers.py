@@ -69,8 +69,8 @@ class BuilderClient:
     async def heads(self, spec: BuildHeadsSpec) -> BuildHeads:
         return BuildHeads.model_validate((await self._ask("POST", "/builds/heads", json=spec.model_dump(mode="json"))).json())
 
-    async def put_source(self, key: str, project: int, repository: int, commit: str, pack: AsyncIterator[bytes]) -> None:
-        await self._ask("PUT", f"/builds/{key}/source", params={"project": project, "repository": repository, "commit": commit}, content=pack, timeout=UPLOAD)
+    async def put_source(self, key: str, project: int, repository: int, commit: str, pack: AsyncIterator[bytes], submodule: str = "") -> None:
+        await self._ask("PUT", f"/builds/{key}/source", params={"project": project, "repository": repository, "commit": commit, "submodule": submodule}, content=pack, timeout=UPLOAD)
 
     async def start(self, spec: BuildSpec) -> BuildState:
         return BuildState.model_validate((await self._ask("POST", f"/builds/{spec.id}/start", json=spec.model_dump(mode="json"))).json())
