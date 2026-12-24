@@ -311,6 +311,9 @@ async def test_a_build_finds_the_refs_and_submodules_of_the_clone(bench, tmp_pat
     said, _ = await build(first, show + "; git submodule --quiet update --init libs/one; echo warm > libs/one/out; echo junk > libs/one/junk; echo x > libs/absent/x")
     here = subprocess.run(["sh", "-c", show], cwd=work, capture_output=True, text=True).stdout.replace("someone:t0ken@", "").splitlines()
     assert said == here and "refs/heads/main" in said and "deep" in said and "v1" in said
+    for own in (bench.slot(), bench.slot() / "libs" / "one"):  # readers other than git's own insist on the header
+        header, *refs = (own / ".git" / "packed-refs").read_text().splitlines()
+        assert header == "# pack-refs with: sorted " and refs == sorted(refs, key=lambda line: line.split(" ")[1].encode())
     assert "t0ken" not in "".join(p.read_text(errors="replace") for p in config.ROOT.rglob("*") if p.is_file() and not p.is_symlink())
 
     # Refs move and go, the submodule goes on: only that is sent, and what git ignores in it stays.
@@ -710,7 +713,8 @@ async def test_result_files_come_in_one_archive_and_no_link_leads_out_of_the_bui
     build = await bench.start(sha, make, subdir="src", results=["target", "target/out/secret", ".git/hook", "nothing/*"])
     state = await bench.until(build)
     assert (state.end, state.exit_code, state.results_error) == ("exited", 0, "") and bench.output(build).strip().endswith("/src")
-    assert state.results_missing == ["target/out/secret", ".git/hook", "nothing/*"]
+    assert state.results_missing[1:] == [".git/hook", "nothing/*"]
+    assert state.results_missing[0].startswith("target/out/secret (target/out is a symbolic link that leads out of the repository")
     data = bench.engine.read_results(build, 0, 1 << 20)
     assert len(data) == state.results_bytes
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
@@ -721,6 +725,25 @@ async def test_result_files_come_in_one_archive_and_no_link_leads_out_of_the_bui
     large = await bench.start(sha, "head -c 3000000 /dev/zero > big; exit 4", results=["big"], results_max_mb=2)
     state = await bench.until(large)
     assert state.exit_code == 4 and "larger than 2 MB" in state.results_error and state.results_bytes == 0
+
+
+async def test_result_files_come_through_a_link_only_where_it_is_spelled_out_and_stays_inside(bench):
+    sha = commit(bench.work, {"a.txt": "a"})
+    await bench.send(sha)
+    make = "mkdir -p out/deep; echo built > out/app; echo d > out/deep/d; ln -s out target; ln -s . out/loop; ln -s .git inner; ln -s .. up"
+    for patterns, names, missing in (
+        (["target/app"], ["target/app"], []),
+        (["target/**"], ["target/app", "target/deep/d", "target/loop"], []),
+        (["target/*/d"], ["target/deep/d"], []),
+        (["*/app"], ["out/app"], []),
+        (["target"], ["target"], []),
+        (["inner/HEAD", "up/*", "target/loop/gone"], [], ["inner/HEAD (inner is", "up/* (up is", "target/loop/gone"]),
+    ):
+        state = await bench.until(build := await bench.start(sha, make, results=patterns))
+        assert (state.end, state.exit_code, state.results_error) == ("exited", 0, ""), bench.output(build)
+        with tarfile.open(fileobj=io.BytesIO(bench.engine.read_results(build, 0, 1 << 20))) as tar:
+            assert tar.getnames() == names
+        assert len(state.results_missing) == len(missing) and all(said.startswith(start) for said, start in zip(state.results_missing, missing, strict=True))
 
 
 async def test_a_script_of_the_project_may_use_the_command_within_a_build(bench):

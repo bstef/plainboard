@@ -158,7 +158,7 @@ def test_an_archive_that_unfolds_to_more_than_allowed_is_not_written(tmp_path, m
     archive.write_bytes(packed({"small": "x", "large": "0" * 3_000_000}))
     monkeypatch.setattr(build_command, "UNFOLDED_MOST", 1_000_000)
     with pytest.raises(tarfile.TarError):
-        build_command.unpack(archive, top)
+        build_command.unpack(archive, top, ["**"])
     assert [p.name for p in top.iterdir() if p.stat().st_size > 1] == []
 
 
@@ -259,6 +259,51 @@ def test_result_files_land_in_the_clone_and_nowhere_else(desk, tmp_path):
     assert not (desk.repo / ".git/hooks/pre-commit").exists() and not (desk.repo / "out").is_symlink() and not (desk.repo / "abs").is_symlink()
     assert code == 1 and "not written: ../escape" in err and "no file for --result nope" in err  # what was asked for is not all there
     assert desk.app.ended == [{"log": 1}]
+
+
+def test_result_files_follow_a_link_of_the_clone_the_pattern_spells_out(desk, tmp_path):
+    builds, other = tmp_path / "builds", tmp_path / "other"
+    (builds / "fast").mkdir(parents=True)
+    other.mkdir()
+    (desk.repo / ".gitignore").write_text("/target\n/other\n/hooks\n")
+    (desk.repo / "target").symlink_to(builds)
+    (desk.repo / "other").symlink_to(other)
+    (desk.repo / "hooks").symlink_to(".git/hooks")
+    (builds / "nested").symlink_to(other)
+    desk.app.script = lambda n: {"do": "results"} if not desk.app.ended else {"do": "done", "end": "exited", "exit_code": 0}
+
+    desk.app.archive = packed({"target/fast/app": "program"})
+    code, _, err = desk.run("-r", "target/fast/app", "--", "make")
+    assert code == 0 and err == "" and (builds / "fast/app").read_text() == "program" and (desk.repo / "target").is_symlink()
+    assert "target" not in desk.files(desk.app.spec["sources"][0]["commit"])
+
+    # An archive chooses neither another place behind the link nor another link.
+    desk.app.ended.clear()
+    desk.app.archive = packed({
+        "target/fast/new": "1", "target/evil": "2", "target": ("", "kept.txt"), "target/fast/up": ("", "../../other"), "target/fast/in": ("", "../fast/new"),
+        "other/evil": "3", "hooks/pre-commit": "4", "target/nested/evil": "5",
+    })  # fmt: skip
+    code, _, err = desk.run("-r", "target/fast", "-r", "hooks/*", "--", "make")
+    assert code == 1 and sorted(p.name for p in (builds / "fast").iterdir()) == ["app", "in", "new"]
+    assert sorted(p.name for p in builds.iterdir()) == ["fast", "nested"] and os.readlink(desk.repo / "target") == str(builds)
+    assert list(other.iterdir()) == [] and not (desk.repo / ".git/hooks/pre-commit").exists()
+    assert "target/evil (not asked for" in err and "other/evil (other is a symbolic link here" in err
+
+    # The folder itself: its files are meant, not the link.
+    desk.app.ended.clear()
+    desk.app.archive = packed({"target/all": "x"})
+    assert desk.run("-r", "target", "--", "make")[0] == 0 and (builds / "all").read_text() == "x"
+    assert desk.app.spec["results"] == ["target/**"]
+
+
+def test_links_of_an_archive_never_add_up_to_a_way_out(tmp_path):
+    archive, top = tmp_path / "results.tar.gz", tmp_path / "top"
+    top.mkdir()
+    archive.write_bytes(packed({"a/d": ("", ".."), "target": ("", "a/d/.."), "fine": ("", "a/d")}))
+    assert build_command.unpack(archive, top, ["**"]) == ["target (a link out of the repository)"]
+    archive.write_bytes(packed({"target/x": "x"}))
+    build_command.unpack(archive, top, ["target/x"])
+    assert (top / "target/x").read_text() == "x" and not (tmp_path / "x").exists()
 
 
 def test_on_the_runner_it_runs_in_the_clone_and_says_how_it_ended(desk, tmp_path):

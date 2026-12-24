@@ -111,7 +111,9 @@ class Repository:
         if self.branch:
             self.refs[f"refs/heads/{self.branch}"] = self.commit
         pointers = {name: to[5:] for name, to in self.refs.items() if to.startswith("ref: ")}
-        packed = "".join(f"{to} {name}\n" for name, to in sorted(self.refs.items()) if name not in pointers)
+        # Other readers than git's own insist on the first line. Not "peeled": what tags point at is not written here.
+        names = sorted(self.refs.keys() - pointers.keys(), key=os.fsencode)
+        packed = "# pack-refs with: sorted \n" + "".join(f"{self.refs[name]} {name}\n" for name in names)
         head = f"ref: refs/heads/{self.branch}" if self.branch else self.commit
         for name, text in (("HEAD", head), ("config", config), ("objects/info/alternates", self.objects), ("packed-refs", packed)):
             with open(os.path.join(own, name), "w") as fh:
