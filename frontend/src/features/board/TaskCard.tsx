@@ -8,6 +8,7 @@ import type { Priority, Task } from "../../api/types";
 import { AgentSquare } from "../../components/ui";
 import { useDuration, useWorkSeconds } from "../../lib/time";
 import { useShell } from "../layout/shell-context";
+import { useDecideBy, waitsForUser } from "./forUser";
 
 /** A tag on a ticket row: one outlined mark of fixed height, so tags read as a set. */
 const TAG = "inline-flex h-5 max-w-full items-center gap-1.5 rounded-sm px-1.5 ring-1 ring-inset";
@@ -48,7 +49,9 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
   const seconds = useWorkSeconds(task);
 
   const working = task.active_agent_ids.map((id) => agentById(id)).filter((a) => a !== undefined);
-  const forYou = !!task.user_action || task.open_decisions > 0;
+  const forYou = waitsForUser(task);
+  const optional = task.open_optional_decisions ?? 0;
+  const decideBy = useDecideBy(optional ? task.decide_by : null);
   const mark = forYou ? "mk-you" : working.length > 0 ? "mk-run" : task.manager_active || task.landing ? "mk-plan" : done ? "mk-done" : "";
   // The real work on the ticket so far, and while no turn works what it waits for.
   const ticking = task.working_since.length > 0;
@@ -90,9 +93,15 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
             <span className="line-clamp-3">{task.user_action}</span>
           </p>
         )}
-        {task.open_decisions > 0 && (
+        {task.open_decisions > optional && (
           <p className="mt-1.5">
             <ForYouPlate>{t("decision.title")}</ForYouPlate>
+          </p>
+        )}
+        {optional > 0 && (
+          <p className="mt-1.5 text-fg-2">
+            <b data-part="optional-plate" className="caps mr-1.5 inline-block rounded-sm px-1.5 font-semibold whitespace-nowrap ring-1 ring-line-2 ring-inset">{t("decision.optional")}</b>
+            {decideBy}
           </p>
         )}
         {(hasTags || hasCounts || timer) && (

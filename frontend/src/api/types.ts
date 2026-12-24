@@ -270,7 +270,11 @@ export interface Task {
   attachment_count: number;
   active_agent_ids: number[];
   manager_active: boolean;
+  /** All open ones, the optional ones too. */
   open_decisions: number;
+  /** Those the team doesn't wait for, and the earliest time limit among them. */
+  open_optional_decisions?: number;
+  decide_by?: string | null;
   /** Work is finished and only waits to land: its branch waits for a train, is checked, or is repaired. */
   landing: "waiting" | "checking" | "repairing" | "held" | null;
   /** Real work on the ticket (all turns of everyone, without waiting for jobs or queueing): this plus,
@@ -379,7 +383,13 @@ export interface Decision {
   status: "open" | "answered" | "withdrawn";
   answer_option: number | null;
   answer_text: string;
-  answered_by: "user" | "agent" | null;
+  /** "agent": it recorded the user's answer; "manager": the manager decided an optional one itself. */
+  answered_by: "user" | "agent" | "manager" | null;
+  /** The team doesn't wait for it: without an answer the manager decides, at `decide_by` if it has a limit. */
+  optional?: boolean;
+  /** Index in `options`, like `answer_option`. */
+  recommended_option?: number | null;
+  decide_by?: string | null;
   answered_at: string | null;
   created_at: string;
 }
