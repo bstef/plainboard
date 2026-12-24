@@ -12,6 +12,7 @@ from ..schemas import CUSTOMER_DESCRIPTION_MAX, CUSTOMER_TITLE_MAX, USER_ACTION_
 from ..services import board as board_service
 from ..services import decisions as decision_service
 from ..services import projects as project_service
+from ..services.timing import duration
 from .registry import ALL, MANAGER, ToolContext, ToolError, local_tool, tool
 
 
@@ -109,12 +110,16 @@ class RequestDecisionArgs(BaseModel):
     details: str = Field(default="", description="Markdown: background the user needs")
     options: list[DecisionOption] = Field(default_factory=list, max_length=8, description="Choices to click; empty = free answer only")
     attachment_ids: list[int] = Field(default_factory=list, description="Files for the question as a whole")
+    optional: bool = Field(default=False, description="The team goes on without waiting; if the user doesn't choose, you decide")
+    recommended: int | None = Field(default=None, ge=1, description="Optional ones: number of the option you would choose")
+    decide_in_minutes: int | None = Field(default=None, ge=5, le=7 * 24 * 60, description="Optional ones: you are woken then to decide; empty = when the team rests")
 
 
 class ResolveDecisionArgs(BaseModel):
     decision_id: int
     option: int | None = Field(default=None, ge=1, description="Number of the chosen option")
-    note: str = Field(default="", description="The user's answer in their words")
+    note: str = Field(default="", description="The user's answer in their words, or your reason")
+    decided_myself: bool = Field(default=False, description="You decided, not the user: only optional ones, reason in note")
     withdraw: bool = Field(default=False, description="The question is no longer needed")
 
 
@@ -350,22 +355,28 @@ local_tool(
 async def request_decision(ctx: ToolContext, args: RequestDecisionArgs) -> str:
     task = await board_service.get_task_by_number(ctx.session, ctx.project.id, args.task_number)
     decision = await decision_service.create(
-        ctx.session, task, args.question, details=args.details, options=args.options, attachment_ids=args.attachment_ids, agent_id=ctx.agent.id
-    )
+        ctx.session, task, args.question, details=args.details, options=args.options, attachment_ids=args.attachment_ids, agent_id=ctx.agent.id,
+        optional=args.optional, recommended=args.recommended - 1 if args.recommended else None, decide_in_minutes=args.decide_in_minutes,
+    )  # fmt: skip
+    if decision.optional:
+        when = f"in {duration(args.decide_in_minutes * 60)}" if args.decide_in_minutes else "when the team rests"
+        return f"Optional decision {decision.id} is on the user's list for ticket #{task.number}. Go on with all that doesn't depend on it. Still open {when}, you are asked to decide."
     text = f"Decision {decision.id} is waiting for the user on ticket #{task.number}; it is on their list, no user_action needed."
     if task.user_action:
         text += f" #{task.number} also has user to do: {task.user_action!r}. If that only asks for this decision, clear it (update_task user_action \"\")."
     return text
 
 
-@tool("resolve_decision", "Record the answer the user gave you directly, or withdraw the question.", ResolveDecisionArgs, roles=(MANAGER,))
+@tool("resolve_decision", "Record the answer the user gave you directly, decide an optional one yourself, or withdraw the question.", ResolveDecisionArgs, roles=(MANAGER,))
 async def resolve_decision(ctx: ToolContext, args: ResolveDecisionArgs) -> str:
     decision = await decision_service.get_in_project(ctx.session, ctx.project.id, args.decision_id)
+    if args.withdraw and args.decided_myself:
+        raise ToolError("Either withdraw it or decide it.")
     if args.withdraw:
         await decision_service.withdraw(ctx.session, decision)
         return f"Withdrew decision {decision.id}."
     option_index = args.option - 1 if args.option else None
-    await decision_service.answer(ctx.session, decision, option_index=option_index, text=args.note, by="agent", agent_id=ctx.agent.id)
+    await decision_service.answer(ctx.session, decision, option_index=option_index, text=args.note, by="manager" if args.decided_myself else "agent", agent_id=ctx.agent.id)
     if decision.requested_by_agent_id not in (None, ctx.agent.id):  # e.g. a doc agent's proposal (#156)
         await ctx.runs.decision_answered(ctx.session, decision)
     return f"Recorded decision {decision.id}."

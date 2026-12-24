@@ -1435,10 +1435,15 @@ class Decision(Timestamps, Base):
     details: Mapped[str] = mapped_column(Text, default="")
     options: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)  # label, description, attachment_ids
     attachment_ids: Mapped[list[int]] = mapped_column(JSON, default=list)  # not tied to a single option
+    # Optional: the team doesn't wait for it, and if the user doesn't choose, the manager decides.
+    optional: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    recommended_option: Mapped[int | None] = mapped_column(Integer)  # index into options; only optional ones
+    decide_by: Mapped[datetime | None] = mapped_column(DateTime)  # then the manager decides; the user still can until it has
+    reminded_at: Mapped[datetime | None] = mapped_column(DateTime)  # when the manager was told that the limit has passed
     status: Mapped[str] = mapped_column(String(20), default=DecisionStatus.OPEN)
     answer_option: Mapped[int | None] = mapped_column(Integer)  # index into options
     answer_text: Mapped[str] = mapped_column(Text, default="")
-    answered_by: Mapped[str | None] = mapped_column(String(10))  # user | agent
+    answered_by: Mapped[str | None] = mapped_column(String(10))  # user | agent (recorded the user's answer) | manager (decided itself)
     answered_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 

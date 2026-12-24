@@ -10,6 +10,7 @@ from plainboard_protocol import SCRATCH
 
 from ..models import Agent, AgentNote, Assignment, Attachment, Comment, Decision, DecisionStatus, Note, Project, Repository, Task
 from ..services import customer_texts as customer_text_service
+from ..services import decisions as decision_service
 from ..services.timing import duration
 from ..services.util import truncate
 
@@ -80,10 +81,13 @@ Board and team
   No redundant verification or comments repeating reports. Move finished tickets straight to done.
   Review only for required user inspection, with user_action. Use user_action for any other human task
   in one plain sentence, never for a decision. Decide routine matters yourself. For scope, design or
-  trade-offs prepare options (attach proposals first if useful), call request_decision and stop that
-  work. Every ticket question goes there. Name the ticket in chat. Ask one plain question, few short
-  choices with consequences, recommendation first and attachment ids. Record chat answers with
-  resolve_decision.
+  trade-offs prepare options (attach proposals first if useful) and call request_decision. Every ticket
+  question goes there. Name the ticket in chat. Ask one plain question, few short choices with
+  consequences, recommendation first and attachment ids. Record chat answers with resolve_decision.
+  Normal decision, stop that work: can't be undone, costs money, deletes data or the user reserved it.
+  Optional: other choices where waiting would hold up work. Go on with all that doesn't depend on it,
+  set a limit if the answer is needed by then, decide yourself when it passes or nothing else can go on.
+  Never make a normal question optional because the user is slow.
 - Keep visible task lists current after reports (max 15 open per member). Track waiting work and
   follow-ups only. Delete obsolete entries. Lists never start work. Delegate ready work directly.
 - Use batch tools for many tickets. Done tickets auto-archive. For product-facing tickets write public
@@ -524,10 +528,10 @@ def ticket_brief(
             f"- {a.id} {a.filename}: " + (_purged(a) if a.purged_at else runner_path(a) + (" (for the user's review)" if a.id in for_user else "")) for a in attachments
         ]
     if open_decisions := [d for d in decisions if d.status == DecisionStatus.OPEN]:
-        lines += ["", "Waiting for the user's decision:"]
-        for d in open_decisions:
-            options = "; ".join(f"{i}. {o['label']}" for i, o in enumerate(d.options, 1))
-            lines.append(f"- Decision {d.id}: {d.question}" + (f" ({options})" if options else ""))
+        if waiting := [d for d in open_decisions if not d.optional]:
+            lines += ["", "Waiting for the user's decision:", *(decision_service.line(d) for d in waiting)]
+        if optional := [d for d in open_decisions if d.optional]:
+            lines += ["", "Optional decisions (work goes on; the manager decides if the user doesn't):", *(decision_service.line(d) for d in optional)]
     if comments:
         older = (comment_total or 0) - len(comments)
         more = f" (last {len(comments)} of {comment_total}; {older} older: get_comments)" if older > 0 else ""
@@ -912,10 +916,11 @@ def with_attachments(text: str, files: list[dict] | None) -> str:
     return f"{text}\n\n{note}" if text else note
 
 
-def board_check(tasks: list[Task]) -> str:
+def board_check(tasks: list[Task], asked: dict[int, str] | None = None) -> str:
+    """``asked``: what to say of the optional decisions open on a ticket (``decisions.notes``)."""
     if not tasks:
         return ""
-    lines = [f"- #{t.number} {truncate(t.title, 80)}" for t in tasks[:BOARD_CHECK_TICKETS]]
+    lines = [f"- #{t.number} {truncate(t.title, 80)}" + (asked or {}).get(t.id, "") for t in tasks[:BOARD_CHECK_TICKETS]]
     return "Board check: in progress, but nobody is working on these. Move each to done (to review only if the user has to look at it), or start its next step:\n" + "\n".join(lines)
 
 

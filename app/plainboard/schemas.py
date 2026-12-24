@@ -830,7 +830,9 @@ class TaskOut(ORM):
     attachment_count: int = 0
     active_agent_ids: list[int] = Field(default_factory=list)  # agents with open assignments
     manager_active: bool = False
-    open_decisions: int = 0
+    open_decisions: int = 0  # all of them
+    open_optional_decisions: int = 0  # how many of those the team doesn't wait for
+    decide_by: UTCDateTime | None = None  # the earliest limit of the open optional ones
     # Work is finished and only waits to land (no open assignment): its branch waits for a train, is checked, or is repaired.
     landing: Literal["waiting", "checking", "repairing", "held"] | None = None
     # Real work on the ticket (all turns of everyone, without waiting for jobs or queueing): work_seconds
@@ -1408,10 +1410,13 @@ class DecisionOut(ORM):
     details: str
     options: list[DecisionOption]
     attachment_ids: list[int]
+    optional: bool = False
+    recommended_option: int | None = None
+    decide_by: UTCDateTime | None = None
     status: str
     answer_option: int | None
     answer_text: str
-    answered_by: str | None
+    answered_by: Literal["user", "agent", "manager"] | None
     answered_at: UTCDateTime | None
     created_at: UTCDateTime
 
