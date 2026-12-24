@@ -17,6 +17,7 @@ How to set PlainBoard up, use it, and find every setting. For the design of the 
 - [Updating](#updating)
 - [Moving a project to another PlainBoard](#moving-a-project-to-another-plainboard)
 - [On a server](#on-a-server)
+- [Build servers](#build-servers)
 - [Behind a reverse proxy](#behind-a-reverse-proxy)
 - [PostgreSQL](#postgresql)
 - [Preview](#preview)
@@ -119,6 +120,7 @@ whole installation. Everyone finds their own account here; the rest is for admin
 | Repositories | The repositories: by address, chosen from GitHub, or newly created there. Click one for its address, base branch, checks and access |
 | Team | Pause this project for good; how many agents work at once, which subscription they run on, whether the manager is told when work is finished |
 | Board | When tickets leave *Review* and when done tickets are archived |
+| Builds | Whether it builds on [build servers](#build-servers), on which, and what happens when none is there |
 | Secrets | Keys and tokens for this project's agents only |
 | Members | Who sees the project, as viewer, member or owner |
 | Public API | Keys for showing progress on a website |
@@ -352,6 +354,21 @@ list until it has updated itself. A new token
 The address in the file is the one you opened PlainBoard at. It has to be reachable from the
 other server: behind a reverse proxy that is its public address (the proxy must pass WebSockets on,
 as for the UI). Plan limits, sign-ins of subscriptions and the Storage page stay with the built-in runner.
+
+## Build servers
+
+A build server is a machine that only builds: check runs and the agents' builds and tests run there and don't
+slow down the agents. Switch them on per project in **Project settings > Builds**. **When no server is there**
+decides what happens without one: the project's runner takes over, a few builds at a time, or builds wait.
+
+When a project's last usable build server is gone for more than five minutes (offline, paused, switched off,
+removed or no longer shared), its manager hears once which one, since when and why, and once more when a server
+is back and stays. A short break, an update or a restart of PlainBoard causes no message.
+
+Agents build with `pb-build -- <command>`. A build that waits says why: the servers are full, or there is none and
+it waits for its turn on the runner, with its approximate place. With `pb-build --no-local` a command never runs on
+the runner: if no build server can take it, or the last one goes away meanwhile, it ends with exit code 69 and a line
+that says why, so a script can go to another machine. A server that is only busy is waited for.
 
 ## Behind a reverse proxy
 
