@@ -3,6 +3,7 @@
 import pytest
 from conftest import POSTGRES, idle, runs_of, wait_for
 from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 from test_flow import assignments, chat, delegate, make_member, manager_of, runner
 from test_search import embedder  # noqa: F401 (a fixture)
 
@@ -77,8 +78,15 @@ def unread(client, dev: dict) -> list[str]:
     return rows(client, select(InboxItem.text).where(InboxItem.agent_id == dev["id"], InboxItem.consumed_at.is_(None)))
 
 
+def at_rest(client, pid: int) -> bool:
+    """No turn is queued or runs, and the last one is over: its end is in the database a moment before that. Asked
+    twice, as the end of a turn may start another one (the manager's, for the report)."""
+    runs = client.app_ref.state.runs
+    return not runs._running and idle(client, pid) and not runs._running
+
+
 def ran_once(client, pid: int, dev: dict, task: dict) -> None:
-    wait_for(lambda: assignments(client, pid)[0]["status"] in ("done", "failed") and idle(client, pid))
+    wait_for(lambda: assignments(client, pid)[0]["status"] in ("done", "failed") and at_rest(client, pid))
     (assignment,) = assignments(client, pid)
     assert (assignment["status"], assignment["result"]) == ("done", "fixed")
     (run,) = runs_of(client, pid, agent_id=dev["id"])
@@ -109,7 +117,7 @@ def test_a_connection_lost_while_a_turn_is_prepared_is_made_good(client, project
 @STEPS
 def test_while_the_connection_keeps_breaking_the_assignment_waits_in_the_queue(client, project, monkeypatch, module, name):
     monkeypatch.setattr(run_manager, "START_PAUSES", (0.01, 0.01))
-    monkeypatch.setattr(run_manager, "START_HOLD_SECONDS", 1.0)
+    monkeypatch.setattr(run_manager, "START_HOLD_SECONDS", 60.0)  # it does not start again while the test looks
     pid, runs = project["id"], client.app_ref.state.runs
     dev, task = order(client, pid)
     state = breaking(monkeypatch, module, name, 1000)
@@ -120,8 +128,36 @@ def test_while_the_connection_keeps_breaking_the_assignment_waits_in_the_queue(c
     assert unread(client, dev) == ["the update it has not read"] and not runs._tokens
     assert rows(client, select(Message).where(Message.run_id == run["id"])) == []
     assert state["broke"] == 3  # not again and again
-    state["left"] = 0
-    ran_once(client, pid, dev, task)
+    monkeypatch.setattr(run_manager, "START_HOLD_SECONDS", 0.2)
+    state["left"] = 3
+
+    async def hold_over() -> None:
+        runs._start_holds.clear()
+        runs._wake.set()
+
+    client.portal.call(hold_over)
+    ran_once(client, pid, dev, task)  # after another hold, which ends by itself
+    assert state["broke"] == 6
+
+
+def test_a_connection_lost_as_the_last_step_of_preparing_leaves_no_token(client, project, monkeypatch):
+    """The session breaks when it closes: all is prepared, but nobody gets it."""
+    monkeypatch.setattr(run_manager, "START_PAUSES", (0.01, 0.01))
+    runs, broke = client.app_ref.state.runs, []
+    prepare = runs._prepare
+
+    async def broken(run_id, before):
+        prepared = await prepare(run_id, before)
+        if not broke:
+            broke.append(run_id)
+            raise DBAPIError("ROLLBACK", None, Exception("gone"), connection_invalidated=True)
+        return prepared
+
+    dev, task = order(client, project["id"])
+    monkeypatch.setattr(runs, "_prepare", broken)
+    go(client, project["id"])
+    ran_once(client, project["id"], dev, task)
+    assert broke
 
 
 def test_any_other_error_while_a_turn_is_prepared_still_fails_it(client, project, monkeypatch):
@@ -169,7 +205,7 @@ def test_a_hint_that_takes_too_long_costs_the_turn_only_the_hint(client, project
         await s.execute(text("SELECT pg_sleep(20)"))
 
     monkeypatch.setattr(store, "nearest", slow)
-    monkeypatch.setattr(run_manager, "HINT_SECONDS", 0.3)
+    monkeypatch.setattr(run_manager, "HINT_SECONDS", 2.0)  # long enough to get to the search on a busy machine
     dev, task = order(client, project["id"])
     go(client, project["id"])
     ran_once(client, project["id"], dev, task)
