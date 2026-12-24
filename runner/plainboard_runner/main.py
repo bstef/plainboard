@@ -9,6 +9,7 @@ import asyncio
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -105,11 +106,14 @@ async def measure_usage_now() -> MachineUsage:
 
 
 _cleaning = asyncio.Lock()
+_urgent = ThreadPoolExecutor(8, thread_name_prefix="cleanup-urgent")  # nearly full: never behind other slow work in threads
 
 
 @app.post("/cleanup", response_model=CleanupResult)
 async def clean_up(body: CleanupSpec) -> CleanupResult:
-    """Free room with what can be made again (see cleanup.py); one cleanup at a time."""
+    """Free room with what can be made again (see cleanup.py); one cleanup at a time, but an urgent one waits for none."""
+    if body.urgent:
+        return await asyncio.get_running_loop().run_in_executor(_urgent, cleanup.run, body)
     if _cleaning.locked():
         return CleanupResult(skipped=["a cleanup runs already"])
     async with _cleaning:
@@ -122,7 +126,10 @@ async def clean_up(body: CleanupSpec) -> CleanupResult:
 @app.post("/cleanup/candidates", response_model=list[CleanupCandidate])
 async def cleanup_candidates(body: CandidatesSpec) -> list[CleanupCandidate]:
     """What the manager may delete, with sizes and how safe that is (see cleanup.py)."""
-    return await asyncio.to_thread(cleanup.candidates, body)
+    try:
+        return await asyncio.to_thread(cleanup.candidates, body)
+    except cleanup.StillLooking as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
 @app.post("/workspaces/unpushed", response_model=list[UnpushedWork])
@@ -134,10 +141,13 @@ async def workspaces_unpushed(body: UnpushedSpec) -> list[UnpushedWork]:
 @app.post("/cleanup/trim", response_model=CleanupResult)
 async def cleanup_trim(body: TrimSpec) -> CleanupResult:
     """Shrink the big shared tool caches, oldest files first (see cleanup.py)."""
+    if body.urgent:
+        return await asyncio.get_running_loop().run_in_executor(_urgent, cleanup.trim, body)
+    sizes = await asyncio.to_thread(cleanup.tool_cache_sizes)
     if _cleaning.locked():
         return CleanupResult(skipped=["a cleanup runs already"])
     async with _cleaning:
-        result = await asyncio.to_thread(cleanup.trim, body)
+        result = await asyncio.to_thread(cleanup.trim, body, sizes)
     if result.freed:
         usage.measure_soon(force=True)
     return result

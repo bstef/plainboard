@@ -122,6 +122,10 @@ class Gate:
     def _lock(self, folder: str) -> asyncio.Lock:
         return self._locks.setdefault(folder, asyncio.Lock())
 
+    def held(self, folder: str) -> bool:
+        """A turn or job starts there now, or something is deleted there."""
+        return self._lock(folder).locked()
+
     @contextlib.asynccontextmanager
     async def closed(self, folders: Iterable[str]) -> AsyncIterator[None]:
         """No turn or job starts in these folders meanwhile."""
@@ -155,6 +159,8 @@ class Gate:
     async def idle(self) -> None:
         """The drains whose agent has nothing running now go at once."""
         for folder in list(self.drains):
+            if self.held(folder):  # the next time: one folder that takes long holds up no other
+                continue
             async with self._lock(folder):
                 drain = self.drains.get(folder)
                 if drain is not None and not await self._working(drain.agent_id):

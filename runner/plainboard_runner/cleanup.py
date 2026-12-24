@@ -28,15 +28,17 @@ of its own (the app does not send those), git history. ``git gc`` is not run on 
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
-import shutil
 import stat
 import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from plainboard_protocol import QUICK_CHECK_FOLDER, SCRATCH, CandidatesSpec, CleanedItem, CleanupCandidate, CleanupFolder, CleanupResult, CleanupSpec, DeleteSpec, TrimSpec, UnpushedSpec, UnpushedWork
@@ -275,12 +277,37 @@ def unpushed_work(spec: UnpushedSpec) -> list[UnpushedWork]:
     return out
 
 
+def _rmtree(root: Path) -> int:
+    """Delete a folder and count what goes; what can't be deleted stays. Nothing is measured before: under load that takes
+    longer than deleting, and the disk fills meanwhile. Links are never followed."""
+    freed = 0
+    if root.is_symlink() or not root.is_dir():
+        return 0
+    for _, dirs, files, fd in os.fwalk(root, topdown=False, follow_symlinks=False):
+        for name in files:
+            try:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                os.unlink(name, dir_fd=fd)
+            except OSError:
+                continue
+            if st.st_nlink <= 1:  # else its other name keeps the bytes
+                freed += _file_bytes(st)
+        for name in dirs:
+            try:
+                os.rmdir(name, dir_fd=fd)
+            except NotADirectoryError:  # a link to a folder
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=fd)
+            except OSError:
+                pass
+    with contextlib.suppress(OSError):
+        root.rmdir()
+    return freed
+
+
 def _remove(paths: list[Path], what: str, result: CleanupResult) -> None:
-    sizes = _size(paths)
     for path in paths:
-        shutil.rmtree(path, ignore_errors=True)
-        left = _size([path]).get(path, 0) if path.exists() else 0
-        freed = max(0, sizes.get(path, 0) - left)
+        freed = _rmtree(path)
         result.items.append(CleanedItem(path=str(path), what=what, bytes=freed))  # type: ignore[arg-type]
         result.freed += freed
 
@@ -369,9 +396,19 @@ def _valid(entry: CleanupFolder) -> Path | None:
 
 
 def run(spec: CleanupSpec, now: float | None = None) -> CleanupResult:
+    """``spec.urgent`` (nearly full): nothing is measured first; the app sends one folder at a time, so that one that hangs
+    holds up no other, and none for the logs and caches."""
     now = now or time.time()
     result = CleanupResult()
+    if not (spec.urgent and spec.folders):
+        _run_shared(spec, now, result)
+    _run_folders(spec, now, result)
+    forget_sizes([i.path for i in result.items])
+    log.info("Cleaned up %d bytes (%s%s, %d items)", result.freed, spec.level, ", urgent" if spec.urgent else "", len(result.items))
+    return result
 
+
+def _run_shared(spec: CleanupSpec, now: float, result: CleanupResult) -> None:
     logs = jobs.prune()
     if logs:
         result.items.append(CleanedItem(path=str(config.JOBS_ROOT), what="logs", bytes=logs))
@@ -393,7 +430,10 @@ def run(spec: CleanupSpec, now: float | None = None) -> CleanupResult:
             else:
                 _unlink(path, result)
 
-    min_idle = MIN_IDLE_SECONDS[spec.level]
+
+def _run_folders(spec: CleanupSpec, now: float, result: CleanupResult) -> None:
+    unused_only = spec.urgent and spec.level == "hard"
+    min_idle = 0 if unused_only else MIN_IDLE_SECONDS[spec.level]
     for entry in sorted(spec.folders, key=lambda f: (not f.orphan, f.idle_since)):
         if result.freed >= spec.need:
             break
@@ -403,8 +443,17 @@ def run(spec: CleanupSpec, now: float | None = None) -> CleanupResult:
             continue
         if not entry.orphan and now - entry.idle_since < min_idle:
             continue
-        if entry.locked or str(folder) in busy_folders():
+        if entry.locked or (not unused_only and str(folder) in busy_folders()):
             result.skipped.append(f"{folder}: in use")
+            continue
+        if unused_only:
+            for path in sorted(build_outputs(folder, "hard"), key=lambda p: -_sizes.get(str(p), (0, 0.0))[0]):
+                if result.freed >= spec.need:
+                    break
+                if _unused(path, _cwds(), _opened()):  # right before each: deleting the one before can take a while
+                    _remove([path], "build", result)
+                else:
+                    result.skipped.append(f"{path}: in use")
             continue
         if entry.orphan:
             reason = unpushed(folder)
@@ -413,9 +462,6 @@ def run(spec: CleanupSpec, now: float | None = None) -> CleanupResult:
                 continue
             result.skipped.append(f"{folder}: kept, {reason}")
         _remove(build_outputs(folder, spec.level), "build", result)
-    forget_sizes([i.path for i in result.items])
-    log.info("Cleaned up %d bytes (%s, %d items)", result.freed, spec.level, len(result.items))
-    return result
 
 
 # --- candidates for the manager ---------------------------------------------------------------
@@ -561,7 +607,7 @@ def mentions(folders: list[Path], targets: list[Path], home: Path, wait: float |
     if not targets or not folders:
         return {}
     deadline = None if wait is None else time.monotonic() + wait
-    clones = {folder: repos(folder) for folder in folders}
+    clones = {folder: _clones[str(folder)] if wait is not None and str(folder) in _clones else repos(folder) for folder in folders}
     for _ in range(2):
         now = time.time()
         due = [r for rs in clones.values() for r in rs if _due(_greps.get(str(r), (None, []))[0], now)]
@@ -785,54 +831,58 @@ def _within(path: str, folder: str) -> bool:
     return path == folder or path.startswith(folder.rstrip("/") + "/")
 
 
-def candidates(spec: CandidatesSpec, only: set[str] | None = None, sizes: bool = True) -> list[CleanupCandidate]:
-    """What the manager may delete, with its size and how safe that is. ``only``: just what these paths are in.
-    ``spec.wait``: answer within about that many seconds, with sizes measured earlier where new ones take longer."""
-    deadline = None if spec.wait is None else time.monotonic() + spec.wait
-    found: list[CleanupCandidate] = []
+@dataclass
+class _Look:
+    """What the processes here use, read once for a look at many folders."""
+
+    cwds: set[str]
+    opened: list[str]
+    in_use: set[str | None]
+
+
+def _look_now() -> _Look:
     cwds = _cwds()
-    in_use = {folder_of(c) for c in cwds}
-    opened = _opened()
+    return _Look(cwds, _opened(), {folder_of(c) for c in cwds})
 
-    def wanted(path: Path) -> bool:
-        return only is None or any(_within(p, str(path)) or _within(str(path), p) for p in only)
 
-    for entry in spec.folders:
-        folder = _valid(entry)
-        if folder is None or not wanted(folder):
-            continue
-        busy = entry.busy or entry.locked or str(folder) in in_use
-        if entry.orphan:
-            reason = unpushed(folder)
-            if reason is None:
-                found.append(CleanupCandidate(path=str(folder), what="folder", safety="busy" if busy else "safe", why="in use" if busy else "", locked=busy))
-                continue
-            found.append(CleanupCandidate(path=str(folder), what="folder", safety="keep", why=reason))
-        elif entry.clones is not None:
-            for extra in extra_folders(folder, entry.clones):
-                if wanted(extra):
-                    safety, why = _work_state(extra, entry.busy or entry.locked, cwds)
-                    locked = entry.locked or any(_within(c, str(extra)) for c in cwds)
-                    found.append(CleanupCandidate(path=str(extra), what="workdir", safety=safety, why=why, locked=locked))  # type: ignore[arg-type]
-        for path in build_outputs(folder, "hard"):
-            unused = _unused(path, cwds, opened)
-            found.append(
-                CleanupCandidate(
-                    path=str(path), what="build", safety="busy" if busy else "safe", why=WORKING if entry.locked else "", unused=unused, locked=entry.locked or not unused
-                )
-            )
+def _everything(path: Path) -> bool:
+    return True
 
-    home = Path.home()
+
+def _folder_candidates(entry: CleanupFolder, folder: Path, look: _Look, wanted: Callable[[Path], bool] = _everything) -> list[CleanupCandidate]:
+    """What of an agent's folder may be offered, without sizes. git looks through each clone: slow on a busy machine."""
+    found: list[CleanupCandidate] = []
+    busy = entry.busy or entry.locked or str(folder) in look.in_use
+    if entry.orphan:
+        reason = unpushed(folder)
+        if reason is None:
+            return [CleanupCandidate(path=str(folder), what="folder", safety="busy" if busy else "safe", why="in use" if busy else "", locked=busy)]
+        found.append(CleanupCandidate(path=str(folder), what="folder", safety="keep", why=reason))
+    elif entry.clones is not None:
+        for extra in extra_folders(folder, entry.clones):
+            if wanted(extra):
+                safety, why = _work_state(extra, entry.busy or entry.locked, look.cwds)
+                locked = entry.locked or any(_within(c, str(extra)) for c in look.cwds)
+                found.append(CleanupCandidate(path=str(extra), what="workdir", safety=safety, why=why, locked=locked))  # type: ignore[arg-type]
+    for path in build_outputs(folder, "hard"):
+        unused = _unused(path, look.cwds, look.opened)
+        found.append(
+            CleanupCandidate(path=str(path), what="build", safety="busy" if busy else "safe", why=WORKING if entry.locked else "", unused=unused, locked=entry.locked or not unused)
+        )
+    return found
+
+
+def _home_candidates(home: Path, look: _Look, wanted: Callable[[Path], bool] = _everything, exact: Callable[[Path], bool] = _everything) -> list[CleanupCandidate]:
+    """What of the shared home may be offered, without sizes."""
+    found: list[CleanupCandidate] = []
+    cwds = look.cwds
     tools = {str(home / rel): tool for rel, (tool, _) in TOOL_CACHES.items()}
-    def exact(path: Path) -> bool:
-        return only is None or any(_within(str(path), p) for p in only)
-
-    marks = _home_agents(home) if spec.home else []
+    marks = _home_agents(home)
 
     def agents_in(path: Path) -> list[int]:
         return sorted({a for cwd, a in marks if _within(cwd, str(path))})
 
-    for path, what in home_folders(home) if spec.home else []:
+    for path, what in home_folders(home):
         if not wanted(path):
             continue
         if what == "cache":
@@ -857,7 +907,7 @@ def candidates(spec: CandidatesSpec, only: set[str] | None = None, sizes: bool =
             busy = any(_within(c, str(unit)) for c in cwds)
             for out in build_outputs(unit, "hard"):
                 if exact(out):
-                    unused = _unused(out, cwds, opened)
+                    unused = _unused(out, cwds, look.opened)
                     found.append(
                         CleanupCandidate(
                             path=str(out),
@@ -869,6 +919,82 @@ def candidates(spec: CandidatesSpec, only: set[str] | None = None, sizes: bool =
                             locked=busy or not unused,
                         )
                     )
+    return found
+
+
+HOME = "home"  # the shared home's key in ``_looked``, next to the agent folders' paths
+_looked: dict[str, tuple[float, list[CleanupCandidate]]] = {}  # agent folder or HOME → when it was last looked at whole, what may be offered of it
+_clones: dict[str, list[Path]] = {}  # agent folder → its clones at that look
+
+
+class StillLooking(Exception):
+    """Some folders were never looked at yet and the caller can't wait longer; it goes on in the background."""
+
+    def __init__(self, done: int, total: int) -> None:
+        super().__init__(f"Still looking through the folders on this busy machine ({done} of {total} done), it goes on by itself: ask again in some minutes.")
+
+
+def _look_at(entries: list[tuple[CleanupFolder, Path]], home: Path | None) -> None:
+    """Look at these folders and keep what may be offered of each, those never looked at first, then the longest ago."""
+    todo: list[tuple[str, CleanupFolder | None, Path]] = [(str(folder), entry, folder) for entry, folder in entries]
+    if home is not None:
+        todo.append((HOME, None, home))
+    for key, entry, folder in sorted(todo, key=lambda x: _looked.get(x[0], (0.0, []))[0]):
+        look, at = _look_now(), time.time()
+        try:
+            found = _home_candidates(folder, look) if entry is None else _folder_candidates(entry, folder, look)
+            clones = [] if entry is None else repos(folder)
+        except Exception:  # e.g. deleted meanwhile: the others are looked at all the same
+            log.exception("Could not look for cleanup candidates in %s", folder)
+            found, clones = [], []
+        for c in found:
+            c.looked = at
+        with _lock:
+            _looked[key] = (at, found)
+            _clones[key] = clones
+
+
+def _kept_look(entries: list[tuple[CleanupFolder, Path]], home: Path | None, deadline: float) -> list[CleanupCandidate]:
+    """A new look if it is done by the deadline, else the earlier one of each folder not done (``CleanupCandidate.looked``
+    says when); the look goes on for the next call. Only for listings: a deletion always looks again itself."""
+    keys = [str(folder) for _, folder in entries] + ([HOME] if home is not None else [])
+    asked = time.time()
+    for _ in range(2):  # a look for another call may run already: then once more for what it did not do
+        due = [(e, f) for e, f in entries if _looked.get(str(f), (0.0, []))[0] < asked]
+        at_home = home if home is not None and _looked.get(HOME, (0.0, []))[0] < asked else None
+        if not (due or at_home) or not _in_background("look", lambda d=due, h=at_home: _look_at(d, h), _until(deadline)):
+            break
+    with _lock:
+        done = [k for k in keys if k in _looked]
+        if len(done) < len(keys):
+            raise StillLooking(len(done), len(keys))
+        found = [c.model_copy() for k in keys for c in _looked[k][1]]
+    return [c for c in found if os.path.lexists(c.path)]  # deleted since an earlier look
+
+
+def candidates(spec: CandidatesSpec, only: set[str] | None = None, sizes: bool = True) -> list[CleanupCandidate]:
+    """What the manager may delete, with its size and how safe that is. ``only``: just what these paths are in.
+    ``spec.wait``: answer within about that many seconds, with what was looked at and measured earlier where that takes
+    longer now (``StillLooking`` if a folder never was)."""
+    deadline = None if spec.wait is None else time.monotonic() + spec.wait
+    home = Path.home()
+    entries = [(e, f) for e in spec.folders if (f := _valid(e)) is not None]
+    if only is None and deadline is not None:
+        found = _kept_look(entries, home if spec.home else None, deadline)
+    else:
+
+        def wanted(path: Path) -> bool:
+            return only is None or any(_within(p, str(path)) or _within(str(path), p) for p in only)
+
+        def exact(path: Path) -> bool:
+            return only is None or any(_within(str(path), p) for p in only)
+
+        look, at = _look_now(), time.time()
+        found = [c for entry, folder in entries if wanted(folder) for c in _folder_candidates(entry, folder, look, wanted)]
+        if spec.home:
+            found += _home_candidates(home, look, wanted, exact)
+        for c in found:
+            c.looked = at
 
     if sizes:
         measured = _measure([Path(c.path) for c in found], _until(deadline))
@@ -878,8 +1004,7 @@ def candidates(spec: CandidatesSpec, only: set[str] | None = None, sizes: bool =
             if c.what in ("home", "cache"):
                 inside = sorted(((Path(p).name, n) for p, (n, _) in measured.items() if os.path.dirname(p) == c.path), key=lambda e: -e[1])
                 c.entries = dict(inside[:6])
-        agent_folders = [f for e in spec.folders if (f := _valid(e)) is not None]
-        named = mentions(agent_folders, [Path(c.path) for c in found if c.what in ("home", "cache") and not c.tool], home, _until(deadline))
+        named = mentions([f for _, f in entries], [Path(c.path) for c in found if c.what in ("home", "cache") and not c.tool], home, _until(deadline))
         for c in found:
             c.mentioned = named.get(c.path, [])
     return found
@@ -889,8 +1014,8 @@ def _file_bytes(st: os.stat_result) -> int:
     return st.st_blocks * 512 or st.st_size  # on disk, as du counts
 
 
-def trim_oldest(root: Path, amount: int) -> int:
-    """Delete the files of a cache used longest ago until ``amount`` bytes are gone; the tool fetches or builds them again."""
+def _files(root: Path) -> list[tuple[float, str, int]]:
+    """Last use, path and bytes of each file in a cache."""
     files = []
     for dirpath, _, names in os.walk(root):
         for name in names:
@@ -900,8 +1025,13 @@ def trim_oldest(root: Path, amount: int) -> int:
             except OSError:
                 continue
             files.append((max(st.st_atime, st.st_mtime), path, _file_bytes(st)))
+    return files
+
+
+def trim_oldest(root: Path, amount: int, files: list[tuple[float, str, int]] | None = None) -> int:
+    """Delete the files of a cache used longest ago until ``amount`` bytes are gone; the tool fetches or builds them again."""
     freed = 0
-    for _, path, n in sorted(files):
+    for _, path, n in sorted(_files(root) if files is None else files):
         if freed >= amount:
             break
         try:
@@ -918,20 +1048,36 @@ def trim_oldest(root: Path, amount: int) -> int:
     return freed
 
 
-def trim(spec: TrimSpec) -> CleanupResult:
-    """Shrink the big shared tool caches, the biggest first and in each the oldest files first, never below
-    ``keep`` nor below half, until ``need`` bytes are gone. Each item says which agent folders use that tool."""
+def _tool_caches() -> list[tuple[Path, str, tuple[str, ...]]]:
     home = Path.home()
-    roots = [(home / rel, tool, markers) for rel, (tool, markers) in TOOL_CACHES.items() if (home / rel).is_dir() and not (home / rel).is_symlink()]
-    sizes = _size([r for r, _, _ in roots])
+    return [(home / rel, tool, markers) for rel, (tool, markers) in TOOL_CACHES.items() if (home / rel).is_dir() and not (home / rel).is_symlink()]
+
+
+def tool_cache_sizes() -> dict[Path, int]:
+    """For ``trim``, at the lowest priority: under load it takes long, so no lock is held meanwhile."""
+    return _size([r for r, _, _ in _tool_caches()])
+
+
+def trim(spec: TrimSpec, sizes: dict[Path, int] | None = None) -> CleanupResult:
+    """Shrink the big shared tool caches, the biggest first and in each the oldest files first, never below
+    ``keep`` nor below half, until ``need`` bytes are gone. Each item says which agent folders use that tool.
+    ``spec.urgent``: earlier sizes only say which is first, the files of each are counted right before."""
+    roots = _tool_caches()
+    if spec.urgent:
+        sizes = {r: _sizes.get(str(r), (0, 0.0))[0] for r, _, _ in roots}
+    elif sizes is None:
+        sizes = tool_cache_sizes()
     folders = [f for e in spec.folders if (f := _valid(e)) is not None]
     result = CleanupResult()
     for root, tool, markers in sorted(roots, key=lambda r: -sizes.get(r[0], 0)):
-        size = sizes.get(root, 0)
-        if result.freed >= spec.need or size < spec.large:
+        if result.freed >= spec.need:
+            break
+        files = _files(root) if spec.urgent else None
+        size = sizes.get(root, 0) if files is None else sum(n for _, _, n in files)
+        if size < spec.large:
             continue
         amount = min(size - max(spec.keep, size // 2), spec.need - result.freed)
-        freed = trim_oldest(root, amount) if amount > 0 else 0
+        freed = trim_oldest(root, amount, files) if amount > 0 else 0
         if freed:
             result.items.append(CleanedItem(path=str(root), what="cache", bytes=freed, users=users(folders, markers)))
             result.freed += freed
