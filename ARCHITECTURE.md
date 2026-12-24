@@ -119,10 +119,15 @@ token that is valid only while the run lasts and only for that run's project and
    (`set_parallel_agents`), up to the user's `manager_parallel_limit` (0: not at all).
 2. `_prepare`: link a wake-up to the agent's open assignment, consume the inbox, store the user
    message, start a new context for a member's assignment on another ticket, build the turn
-   (`ContextManager.build_turn`), issue a run token, then assemble the `RunSpec`.
+   (`ContextManager.build_turn`), assemble the `RunSpec`, then issue a run token. If the database connection
+   breaks before the runner has the turn (`db.connection_lost`), `_start` undoes all of it in one transaction
+   (`_undo_start`: the message, the inbox, the status) and prepares it again in a fresh session; if that does
+   not help the turn waits in the queue (`START_PAUSES`, `START_HOLD_SECONDS`). Any other error fails the turn.
+   Never put a time limit around a query of a session that is used afterwards: cancelling the query closes the
+   session's connection. Give it a session of its own (`_related_hint`).
 3. `_stream`: persist assistant texts and tool calls, publish text deltas over the WebSocket, and track
    context size from usage events.
-4. `_finish` → `_after_run`: route results (answer to the asker; for an assignment's turn either keep
+4. `_end` → `_finish` (again if the database connection breaks) → `_after_run`: route results (answer to the asker; for an assignment's turn either keep
    the assignment open for its job or close it: report to the requester's inbox, wake the requester;
    the report stays with the assignment, which the ticket shows, and is no comment), then `maybe_compress`. After every run `_settle` makes sure an open assignment
    that waits for nothing any more gets the turn that finishes it (also after a restart).
