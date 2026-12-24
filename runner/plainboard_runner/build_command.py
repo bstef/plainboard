@@ -17,6 +17,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -24,6 +25,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn
 
@@ -54,7 +56,8 @@ current repository as it is now, with uncommitted and new files (not ignored one
 with the command's exit code.
 
   -r, --result PATTERN    bring this file or folder back, also an ignored one (e.g. -r target/release/app,
-                          -r 'dist/**'); from the current folder, may be given several times
+                          -r 'dist/**'); from the current folder, may be given several times. A link to a folder
+                          in the path (target) is followed where it is written out, not where a * finds it
   -w, --with REPOSITORY   the build also needs this other clone of your workspace, next to this one as here
   -e, --env NAME[=VALUE]  set this variable for the command; your shell's variables don't go along by themselves
   -c, --shell LINE        a shell command line instead of a command
@@ -266,6 +269,18 @@ def from_top(pattern: str, top: Path, subdir: str) -> str:
     return "/".join(parts) or "**"
 
 
+def _spelled(pattern: str) -> list[str]:
+    """The folders at its start a pattern spells out (as builder/results.py)."""
+    parts = pattern.split("/")
+    return parts[: next((n for n, part in enumerate(parts) if set(part) & set("*?[")), len(parts) - 1)]
+
+
+def through(pattern: str, top: Path) -> str:
+    """A folder that is a link in the clone means the files in it, not the link."""
+    where = top / pattern
+    return f"{pattern}/**" if not set(pattern) & set("*?[") and where.is_symlink() and os.path.isdir(where) else pattern
+
+
 # --- the result files ---------------------------------------------------------------------------
 
 
@@ -273,12 +288,35 @@ class Refused(Exception):
     pass
 
 
+def _links(top: Path, patterns: list[str]) -> dict[tuple[str, ...], int]:
+    """The clone's own links to folders that the patterns spell out, with the folders they lead to, open."""
+    found: dict[tuple[str, ...], int] = {}
+    for spelled in map(_spelled, patterns):
+        for n in range(1, len(spelled) + 1):
+            link, path = tuple(spelled[:n]), top.joinpath(*spelled[:n])
+            if link not in found and path.is_symlink() and os.path.isdir(path):
+                real = path.resolve()
+                if not any(p.lower() == ".git" for p in real.parts):
+                    found[link] = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    return found
+
+
+def _asked(parts: list[str], pattern: list[str]) -> bool:
+    """Whether a pattern names this path or a folder it is in."""
+    if not pattern:
+        return True
+    if pattern[0] == "**":
+        return any(_asked(parts[n:], pattern[1:]) for n in range(len(parts) + 1))
+    return bool(parts) and (parts[0] == pattern[0] or fnmatchcase(parts[0], pattern[0])) and _asked(parts[1:], pattern[1:])
+
+
 def _step(folder: int, name: str) -> int:
     """The folder ``name`` in an open one, made if it is missing. A link is not followed: it may lead anywhere."""
     try:
         os.mkdir(name, dir_fd=folder)
     except FileExistsError:
-        pass
+        if stat.S_ISLNK(os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode):
+            raise Refused(f"{name} is a symbolic link here, followed only if it leads to a folder and --result spells it out") from None
     return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
 
 
@@ -290,17 +328,15 @@ def _parts(name: str) -> list[str]:
 
 
 def _link_stays(parts: list[str], target: str) -> bool:
+    """Up only at its start: the folder above a name is another one if that name is a link."""
     if target.startswith("/"):
         return False
     at = parts[:-1]
-    for part in target.split("/"):
-        if part == "..":
-            if not at:
-                return False
-            at = at[:-1]
-        elif part not in ("", "."):
-            at = [*at, part]
-    return not any(p.lower() == ".git" for p in at)
+    steps = [part for part in target.split("/") if part not in ("", ".")]
+    up = next((n for n, part in enumerate(steps) if part != ".."), len(steps))
+    if up > len(at) or ".." in steps[up:]:
+        return False
+    return not any(p.lower() == ".git" for p in [*at[: len(at) - up], *steps[up:]])
 
 
 class _Unfolded:
@@ -323,10 +359,12 @@ class _Unfolded:
         return self._source.tell()
 
 
-def unpack(archive: Path, top: Path) -> list[str]:
+def unpack(archive: Path, top: Path, patterns: list[str]) -> list[str]:
     """The files into the working tree; what was refused. The archive comes from the build, so it is not trusted:
-    every path is walked from the top without following a link, and a file takes its place only when it is whole."""
+    every path is walked from the top without following a link, and a file takes its place only when it is whole.
+    Only links the clone had before and the patterns spell out are followed, for nothing but what the patterns name."""
     refused = []
+    links = _links(top, patterns)
     root = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
     try:
         with gzip.open(archive) as source, tarfile.open(fileobj=_Unfolded(source), mode="r:") as tar:  # type: ignore[arg-type]
@@ -335,6 +373,14 @@ def unpack(archive: Path, top: Path) -> list[str]:
                 fresh = f".{NAME}-{secrets.token_hex(6)}"
                 try:
                     parts = _parts(member.name)
+                    if tuple(parts) in links:
+                        raise Refused("it would replace a symbolic link to a folder")
+                    if link := max((x for x in links if x == tuple(parts[: len(x)])), key=len, default=()):
+                        if not any(_asked(parts, pattern.split("/")) for pattern in patterns):
+                            raise Refused("not asked for, and behind a symbolic link")
+                        os.close(folder)
+                        folder = os.dup(links[link])
+                        parts = parts[len(link) :]
                     if not (member.isreg() or member.issym()):
                         raise Refused("neither a file nor a link")
                     if member.issym() and not _link_stays(parts, member.linkname):
@@ -365,7 +411,8 @@ def unpack(archive: Path, top: Path) -> list[str]:
                 finally:
                     os.close(folder)
     finally:
-        os.close(root)
+        for opened in (root, *links.values()):
+            os.close(opened)
     return refused
 
 
@@ -455,8 +502,10 @@ class Build:
         self.log = 0  # the attempt whose output is being shown
         self.shown = 0  # bytes of it
         self.failed = ""  # result files that did not come back
+        self.patterns: list[str] = []  # of the result files, from the top of the clone
 
     def run(self, spec: dict[str, Any]) -> int:
+        self.patterns = spec["results"]
         begun, told = time.monotonic(), False
         state = self.app.ask("POST", "", {"id": self.id, **spec})
         self.log = state["log"]
@@ -513,7 +562,7 @@ class Build:
                     if not self.app.fetch(f"/{self.id}/results?log={state['log']}", archive):
                         time.sleep(RUNNING_SECONDS)
                         return  # its server went away meanwhile: the next answer says how it goes on
-                    if refused := unpack(archive, self.top):
+                    if refused := unpack(archive, self.top, self.patterns):
                         self.failed = f"not written: {', '.join(refused[:10])}"
                 except (OSError, tarfile.TarError, EOFError) as exc:
                     self.failed = f"the result files could not be written: {exc}"
@@ -625,7 +674,7 @@ def main(args: list[str]) -> int:
         signal.signal(number, interrupted)
     try:
         spec: dict[str, Any] = {"command": options.line, "env": options.env, "subdir": "" if subdir == "." else subdir}
-        spec["results"] = [from_top(pattern, top, subdir) for pattern in options.results]
+        spec["results"] = [through(from_top(pattern, top, subdir), top) for pattern in options.results]
         sources, why = [(clone, top)], ""
         for name in dict.fromkeys(options.neighbours):
             if name == clone:

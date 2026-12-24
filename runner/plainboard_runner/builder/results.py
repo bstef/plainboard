@@ -13,31 +13,53 @@ class TooLarge(Exception):
     pass
 
 
-def plain(top, path):
-    """Whether no folder on the way is a link, and nothing of it is git's."""
+def plain(top, path, named=0):
+    """Whether no folder on the way is a link, except the first ``named``, and nothing of it is git's."""
     parts = path.split("/")
     if any(p.lower() == ".git" for p in parts):
         return False
-    return not any(os.path.islink(os.path.join(top, *parts[:n])) for n in range(1, len(parts)))
+    return not any(os.path.islink(os.path.join(top, *parts[:n])) for n in range(named + 1, len(parts)))
+
+
+def spelled(pattern):
+    """How many folders at its start a pattern spells out. Only these may be links: whoever wrote it meant them."""
+    parts = pattern.split("/")
+    return next((n for n, part in enumerate(parts) if set(part) & set("*?[")), len(parts) - 1)
+
+
+def leads_out(top, pattern):
+    """The first link a pattern spells out that leads out of the build's folder, or into git's."""
+    parts, real = pattern.split("/"), os.path.realpath(top)
+    for n in range(1, spelled(pattern) + 1):
+        path = os.path.join(top, *parts[:n])
+        if os.path.islink(path):
+            to = os.path.relpath(os.path.realpath(path), real).split("/")
+            if to[0] == ".." or any(p.lower() == ".git" for p in to):
+                return "/".join(parts[:n])
+    return ""
 
 
 def find(top, patterns):
     """Every file and link the patterns name, folders with all that is in them; and the patterns that name nothing."""
     found, missing = set(), []
     for pattern in patterns:
+        if link := leads_out(top, pattern):
+            missing.append(f"{pattern} ({link} is a symbolic link that leads out of the repository on the build server: use a normal folder, or let .gitignore name {link} without a slash at the end)")
+            continue
+        named = spelled(pattern)
         hits = [pattern] if os.path.lexists(os.path.join(top, pattern)) else glob.glob(pattern, root_dir=top, recursive=True, include_hidden=True)
         some = False
         for hit in hits:
             hit = os.path.normpath(hit)
             path = os.path.join(top, hit)
-            if hit != "." and not plain(top, hit):
+            if hit != "." and not plain(top, hit, named):
                 continue
-            if os.path.isdir(path) and not os.path.islink(path):
+            if os.path.isdir(path) and (hit.count("/") < named or not os.path.islink(path)):
                 for folder, folders, files in os.walk(path):
                     folders[:] = [f for f in folders if f.lower() != ".git"]
                     for name in [*files, *(f for f in folders if os.path.islink(os.path.join(folder, f)))]:
                         inner = os.path.relpath(os.path.join(folder, name), top)
-                        if plain(top, inner):
+                        if plain(top, inner, named):
                             found.add(inner)
                             some = True
             elif os.path.lexists(path):

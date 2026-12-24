@@ -199,7 +199,7 @@ async def test_an_agents_build_takes_uncommitted_work_along_and_brings_a_file_ba
     build = f"{board.count:08x}"
     archive = tmp_path / "results.tar.gz"
     archive.write_bytes((await board.call("GET", f"/builds/{build}/results?offset=0&limit=4000000")).content)
-    assert archive.stat().st_size == state["results_bytes"] and build_command.unpack(archive, clone) == []
+    assert archive.stat().st_size == state["results_bytes"] and build_command.unpack(archive, clone, ["out/app", "none"]) == []
     assert sh(str(clone / "out/app")) == "not committed"
 
 
