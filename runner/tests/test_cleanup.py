@@ -456,3 +456,75 @@ def test_a_slow_measurement_answers_in_time_with_earlier_sizes_and_goes_on(monke
     release.set()
     cleanup._work["sizes"].join(5)
     assert cleanup._measure([a, b], wait=0.2) == {str(a): (2, 0.0), str(b): (2, 0.0)}
+
+
+def test_an_urgent_cleanup_measures_nothing_and_keeps_what_is_in_use_or_locked(ws, tmp_path, monkeypatch):
+    def hangs(*args, **kwargs):
+        raise AssertionError("nothing is measured near full")
+
+    monkeypatch.setattr(cleanup, "_size", hangs)
+    monkeypatch.setattr(cleanup, "_survey", hangs)
+    folder, turn = agent(ws, "dev"), agent(ws, "turn")
+    repo, other = clone(tmp_path, folder), clone(tmp_path, turn)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "mine").write_text("x" * 1000)
+    (repo / "target" / "link").symlink_to(outside)
+    os.link(outside / "mine", repo / "target" / "hard")
+    monkeypatch.setattr(cleanup, "_opened", lambda: [str(repo / "node_modules" / "left-pad" / "blob")])  # a server uses it
+    folders = [CleanupFolder(path=str(folder), idle_since=time.time(), busy=True), CleanupFolder(path=str(turn), locked=True)]
+    result = cleanup.run(CleanupSpec(level="hard", need=10**12, folders=folders, urgent=True))
+    assert not (repo / "target").exists() and (repo / "src.rs").exists() and (outside / "mine").exists()
+    assert {i.path: i.bytes for i in result.items}[str(repo / "target")] == 20_000  # what is linked elsewhere frees nothing
+    assert (repo / "node_modules").exists() and f"{repo / 'node_modules'}: in use" in result.skipped
+    assert (other / "target").exists() and f"{turn}: in use" in result.skipped
+
+
+def test_an_urgent_cleanup_runs_while_another_one_holds_the_lock(ws, tmp_path):
+    import asyncio
+
+    from plainboard_runner import main
+
+    folder = agent(ws, "dev")
+    repo = clone(tmp_path, folder)
+    spec = CleanupSpec(level="hard", need=10**12, folders=[CleanupFolder(path=str(folder), idle_since=0)])
+
+    async def scenario():
+        async with main._cleaning:
+            assert (await main.clean_up(spec)).skipped == ["a cleanup runs already"]
+            return await asyncio.wait_for(main.clean_up(spec.model_copy(update={"urgent": True})), 10)
+
+    assert asyncio.run(scenario()).freed > 0 and not (repo / "target").exists()
+
+
+def test_a_listing_answers_in_time_when_the_checks_before_the_sizes_are_slow(ws, tmp_path, monkeypatch):
+    import threading
+
+    from plainboard_protocol import CandidatesSpec
+
+    for name in ("_sizes", "_measured", "_looked", "_clones"):
+        monkeypatch.setattr(cleanup, name, {})
+    folder = agent(ws, "dev")
+    repo = clone(tmp_path, folder)
+    spec = CandidatesSpec(folders=[CleanupFolder(path=str(folder), clones=["repo"])], home=False, wait=0.3)
+    release, real = threading.Event(), cleanup.build_outputs
+
+    def slow(*args):
+        release.wait(10)
+        return real(*args)
+
+    monkeypatch.setattr(cleanup, "build_outputs", slow)
+    started = time.monotonic()
+    with pytest.raises(cleanup.StillLooking, match="0 of 1 done"):  # never looked at: it says so
+        cleanup.candidates(spec)
+    release.set()
+    cleanup._work["look"].join(10)
+    first = {c.path: c for c in cleanup.candidates(spec.model_copy(update={"wait": 10}))}
+    assert first[str(repo / "target")].bytes == 20_000
+
+    release.clear()
+    again = {c.path: c for c in cleanup.candidates(spec)}  # the earlier look and sizes, marked with their time
+    release.set()
+    assert time.monotonic() - started < 8
+    assert again[str(repo / "target")].bytes == 20_000 and again[str(repo / "target")].looked == first[str(repo / "target")].looked
+    cleanup._work["look"].join(10)
