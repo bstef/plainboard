@@ -437,6 +437,7 @@ LONG_JOB_SECONDS = 2 * 3600  # an assignment waiting this long for one job may b
 async def in_flight(session: AsyncSession, project_id: int, now: datetime | None = None) -> tuple[list[str], int]:
     """Open assignments and branches on their way to the base branch, one line each, and how many more there are. The
     manager gets this on every turn: what is already ordered comes from here, not from its memory."""
+    from . import builds as build_service
     from . import landings as landing_service
 
     now = now or utcnow()
@@ -449,6 +450,7 @@ async def in_flight(session: AsyncSession, project_id: int, now: datetime | None
     ids = [a.id for a in assignments]
     turns: dict[int, str] = {}
     jobs: dict[int, datetime] = {}
+    job_ids: dict[int, list[str]] = {}
     paused = set(await session.scalars(select(Agent.id).where(Agent.project_id == project_id, ~Agent.enabled))) if ids else set()
     if ids:
         for assignment_id, status in (await session.execute(select(Run.assignment_id, Run.status).where(Run.assignment_id.in_(ids), Run.status.in_(ACTIVE_RUN_STATUSES)))).all():
@@ -456,6 +458,9 @@ async def in_flight(session: AsyncSession, project_id: int, now: datetime | None
                 turns[assignment_id] = status
         started = select(Job.assignment_id, func.min(Job.created_at)).where(Job.assignment_id.in_(ids), Job.status == JobStatus.RUNNING).group_by(Job.assignment_id)
         jobs = dict((await session.execute(started)).all())
+        for assignment_id, runner_id in (await session.execute(select(Job.assignment_id, Job.runner_id).where(Job.assignment_id.in_(jobs), Job.status == JobStatus.RUNNING))).all():
+            job_ids.setdefault(assignment_id, []).append(runner_id)
+    waits = await build_service.waits(session, [*(k for keys in job_ids.values() for k in keys), *(t.job_id for t in trains.values())])
 
     def age(since: datetime) -> str:
         return duration((now - since).total_seconds())
@@ -468,6 +473,8 @@ async def in_flight(session: AsyncSession, project_id: int, now: datetime | None
             state = "paused with its agent; it goes on by itself when the agent is enabled again"
         elif a.status == AssignmentStatus.QUEUED:
             state = "not started yet"
+        elif a.id in jobs and (why := next((waits[k] for k in job_ids[a.id] if k in waits), "")):
+            state = f"its build or check has not started ({age(jobs[a.id])}): {why}"
         elif a.id in jobs:
             long = (now - jobs[a.id]).total_seconds() >= LONG_JOB_SECONDS
             state = f"waiting for its own job ({age(jobs[a.id])}" + ("; if it hangs: stop_job)" if long else ")")
@@ -482,6 +489,8 @@ async def in_flight(session: AsyncSession, project_id: int, now: datetime | None
             state = "did not pass the checks, it is being repaired"
         elif landing.status == LandingStatus.TRAIN and train and train.status == TrainStatus.BLOCKED:
             state = f"passed its checks, waits for pull request #{train.number} to be merged by hand"
+        elif landing.status == LandingStatus.TRAIN and train and train.job_id in waits:
+            state = f"its check run has not started ({age(train.created_at)}): {waits[train.job_id]}"
         elif landing.status == LandingStatus.TRAIN and train:
             state = f"being checked with {train.size - 1} other branch{'es' if train.size != 2 else ''} ({age(train.created_at)})" if train.size > 1 else f"being checked ({age(train.created_at)})"
         else:

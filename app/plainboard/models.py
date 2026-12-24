@@ -262,6 +262,9 @@ class Project(Timestamps, Base):
     issue_settings: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     # Building on build servers (#299, services/builds.settings_of). None: the defaults, off.
     build_settings: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    # Whether its manager has to hear that no build server is left (orchestration/build_watch.py): the last usable ones
+    # ``servers`` [{id, name}], ``told`` (since when the manager knows), ``losses`` (when it was told lately). Empty: it never had one.
+    build_watch: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     # What answers people's questions (orchestration/questions.py). Empty: the default (questions.DEFAULT_*).
     ask_provider: Mapped[str] = mapped_column(String(50), default="", server_default="")
     ask_model: Mapped[str] = mapped_column(String(100), default="", server_default="")
@@ -369,6 +372,12 @@ class SupportAgent(Timestamps, Base):
     idle_minutes: Mapped[int] = mapped_column(Integer, default=10)  # ... as after this long without a turn (the prompt cache is gone)
     batch_seconds: Mapped[int] = mapped_column(Integer, default=5)  # messages of a conversation this close together make one turn
     keep_days: Mapped[int] = mapped_column(Integer, default=30)  # its messages and requests are deleted after this
+    # Files people send with a question (services/support_files.py): none by default; set by people of the project only.
+    file_types: Mapped[list[str]] = mapped_column(JSON, default=list, server_default="[]")  # endings of text files it takes: ".log"
+    images: Mapped[bool] = mapped_column(Boolean, default=False)  # takes PNG, JPEG and WebP
+    max_file_mb: Mapped[int] = mapped_column(Integer, default=5)
+    max_files: Mapped[int] = mapped_column(Integer, default=5)  # per message
+    files_storage_mb: Mapped[int] = mapped_column(Integer, default=200)  # all its files together; past it the oldest go
     webhook_url: Mapped[str] = mapped_column(String(500), default="")
     webhook_secret: Mapped[str] = mapped_column(String(64))
     key_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
@@ -416,6 +425,31 @@ class SupportMessage(Base):
     text: Mapped[str] = mapped_column(Text)
     at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)  # when it was written (the platform's time)
     request_id: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    files: Mapped[list[SupportFile]] = relationship(lazy="selectin", order_by="SupportFile.id", passive_deletes=True)
+
+
+class SupportFile(Base):
+    """A file or image sent with a message, or with a question outside any conversation (``request_id``); it goes with it.
+    Kept as ``storage_name`` in the agent's folder (services/support_files.py), text as UTF-8, images scaled down.
+    ``refused``: it was not taken, and why; only its name is kept, so that the agent knows."""
+
+    __tablename__ = "support_files"
+    __table_args__ = (Index("ix_support_files_conversation", "support_agent_id", "conversation"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    support_agent_id: Mapped[int] = mapped_column(ForeignKey("support_agents.id", ondelete="CASCADE"))
+    message_id: Mapped[int | None] = mapped_column(ForeignKey("support_messages.id", ondelete="CASCADE"), index=True)
+    request_id: Mapped[int | None] = mapped_column(ForeignKey("support_requests.id", ondelete="CASCADE"), index=True)
+    conversation: Mapped[str] = mapped_column(String(200), default="")
+    name: Mapped[str] = mapped_column(String(120))  # cleaned, to show only: never a path
+    kind: Mapped[str] = mapped_column(String(10), default="")  # text | image
+    size: Mapped[int] = mapped_column(Integer, default=0)  # as sent
+    stored: Mapped[int] = mapped_column(Integer, default=0)  # on the disk
+    lines: Mapped[int] = mapped_column(Integer, default=0)
+    width: Mapped[int] = mapped_column(Integer, default=0)
+    height: Mapped[int] = mapped_column(Integer, default=0)
+    storage_name: Mapped[str] = mapped_column(String(40), default="")
+    refused: Mapped[str] = mapped_column(String(30), default="")  # services/support_files.REASONS
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 

@@ -242,7 +242,16 @@ BRIEFING = {
   it refers to (the bot replies there). Only turns count against rate_per_minute/rate_per_day, messages against
   messages_per_day. The same conversation goes on in the same session until it passes context_tokens (default 40000)
   or rests idle_minutes (default 10); then a fresh one starts with a short recap. Messages and requests go after
-  keep_days (default 30). When one asks you (ask_manager), answer briefly: it goes outside.""",
+  keep_days (default 30).
+  Files (logs, configs, screenshots): which text file types and whether images, people set under Support, none by
+  default; GET /api/v1/support/limits (same key) tells the bot. Sent as multipart; a refused file fails nothing, the
+  answer names it in files_refused (code, text):
+  curl <PlainBoard URL>/api/v1/support/requests -H "Authorization: Bearer <key>" -F question="Why does it crash?" \\
+    -F conversation=discord-123 -F "file=@latest.log" -F "file=@error.png"
+  curl <PlainBoard URL>/api/v1/support/messages -H "Authorization: Bearer <key>" -F "files[1]=@latest.log" \\
+    -F 'payload={"conversation": "thread-1", "messages": [{"id": "7", "text": "help"}, {"id": "8", "text": ""}]}'
+  files[<n>] belongs to messages[n], counted from 0. A message may be only a file; when none of its files is taken
+  either, it is left out (requests: 422 with files_refused). When one asks you (ask_manager), answer briefly: it goes outside.""",
     "environment": """`du` over big folders takes minutes here: for disk use read list_cleanup (manager) or measure only the folders
 you need, several at once (`ls -d DIR/* | xargs -P8 -n1 du -sxh`).
 The user can open a web server you start here (dev server, preview build) in their browser: let it listen on
@@ -344,8 +353,8 @@ REPO_ACCESS_NOTES = {
 
 BUILDS = """\
 Run heavy builds, tests and linters as `pb-build -- <command>`, long ones within start_job. It builds your clone as it
-is, uncommitted work included; `pb-build --help` tells how files, variables and other clones go along. Dev servers,
-previews, publishing and deploying run without it."""
+is, uncommitted work included; `pb-build --help` tells how files, variables and other clones go along, and of --no-local
+(only on a build server). Dev servers, previews, publishing and deploying run without it."""
 
 
 def repos_block(repos: list[Repository], workspace: str) -> str:
@@ -889,6 +898,29 @@ def build_environment_fails(own_image: bool, falls_back: bool, output: str) -> s
         f"and {until}. Fix the setup script (update_project){' or have the user change the image' if own_image else ''}; it is tried again once it changed. "
         f"End of its output:\n{output.strip()[-1500:] or '(none)'}"
     )
+
+
+def _server_name(name: str) -> str:
+    return f'"{truncate(" ".join(name.split()), 60)}"'
+
+
+def no_build_server(gone: list[tuple[str, str]], since: datetime, falls_back: bool, slots: int, again: bool) -> str:
+    """``gone``: the project's last usable servers, and why each is not any more."""
+    if not falls_back:
+        now = "They wait until one is usable again, and nothing lands meanwhile (project settings, Builds: When no server is there)"
+    elif slots:
+        now = f"They run on the project's runner now, at most {slots} at once there for all its projects, so they can wait long for their turn"
+    else:
+        now = "The project's runner takes none either (its limit is 0), so they wait until one is usable again"
+    return (
+        f"This project has had no usable build server since {since:%d %b %H:%M} UTC. {'; '.join(f'{_server_name(name)}: {why}' for name, why in gone)}. "
+        f"This is about builds, quick checks and check runs. {now}. Waiting is no hang: don't stop them or start them again. "
+        f"Tell the user, who can see to the server. You hear once when one is usable again{' and has stayed for a while, as this happened before within a day' if again else ''}."
+    )
+
+
+def build_server_back(names: list[str], away: float) -> str:
+    return f"This project has a usable build server again ({', '.join(map(_server_name, names[:3]))}), after {duration(away)} without one: builds and check runs go there."
 
 
 def leftovers_stopped(items: list[str]) -> str:

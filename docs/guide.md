@@ -17,6 +17,7 @@ How to set PlainBoard up, use it, and find every setting. For the design of the 
 - [Updating](#updating)
 - [Moving a project to another PlainBoard](#moving-a-project-to-another-plainboard)
 - [On a server](#on-a-server)
+- [Build servers](#build-servers)
 - [Behind a reverse proxy](#behind-a-reverse-proxy)
 - [PostgreSQL](#postgresql)
 - [Preview](#preview)
@@ -119,6 +120,7 @@ whole installation. Everyone finds their own account here; the rest is for admin
 | Repositories | The repositories: by address, chosen from GitHub, or newly created there. Click one for its address, base branch, checks and access |
 | Team | Pause this project for good; how many agents work at once, which subscription they run on, whether the manager is told when work is finished |
 | Board | When tickets leave *Review* and when done tickets are archived |
+| Builds | Whether it builds on [build servers](#build-servers), on which, and what happens when none is there |
 | Secrets | Keys and tokens for this project's agents only |
 | Members | Who sees the project, as viewer, member or owner |
 | Public API | Keys for showing progress on a website |
@@ -353,6 +355,21 @@ The address in the file is the one you opened PlainBoard at. It has to be reacha
 other server: behind a reverse proxy that is its public address (the proxy must pass WebSockets on,
 as for the UI). Plan limits, sign-ins of subscriptions and the Storage page stay with the built-in runner.
 
+## Build servers
+
+A build server is a machine that only builds: check runs and the agents' builds and tests run there and don't
+slow down the agents. Switch them on per project in **Project settings > Builds**. **When no server is there**
+decides what happens without one: the project's runner takes over, a few builds at a time, or builds wait.
+
+When a project's last usable build server is gone for more than five minutes (offline, paused, switched off,
+removed or no longer shared), its manager hears once which one, since when and why, and once more when a server
+is back and stays. A short break, an update or a restart of PlainBoard causes no message.
+
+Agents build with `pb-build -- <command>`. A build that waits says why: the servers are full, or there is none and
+it waits for its turn on the runner, with its approximate place. With `pb-build --no-local` a command never runs on
+the runner: if no build server can take it, or the last one goes away meanwhile, it ends with exit code 69 and a line
+that says why, so a script can go to another machine. A server that is only busy is waited for.
+
 ## Behind a reverse proxy
 
 PlainBoard speaks plain HTTP on one port. For HTTPS and a name of your own, put a reverse proxy in
@@ -466,7 +483,7 @@ signed-in API, name it: `PLAINBOARD_ALLOWED_ORIGINS=https://other.example.com` (
 a name, each further try waits twice as long (up to five minutes); from another address the person
 signs in as usual. An address gets 30 tries in five minutes. Before PlainBoard knows who sends a
 request, its body may have 1 MB; files and project files only after sign-in (agents' uploads with
-their run's token). The address of a request is the one of the other end, or the one a proxy names in
+their run's token, files for a support agent, up to 64 MB a call, with its key). The address of a request is the one of the other end, or the one a proxy names in
 `CF-Connecting-IP` or `X-Forwarded-For` when that proxy runs on the same host or in a private
 network. A proxy elsewhere: `PLAINBOARD_TRUSTED_PROXIES=203.0.113.10,198.51.100.0/24`.
 
@@ -604,6 +621,41 @@ when it has none of its own). Ideas left out or merged are not listed either.
 
 Both endpoints allow calls from any website, and responses may be cached for 60 seconds. The server must be reachable from where you call
 it (see [On a server](#on-a-server)).
+
+## Files for support agents
+
+A support agent answers questions from outside, e.g. from a Discord bot, with a key of its own (**Support**). People
+often add a log, a configuration file or a screenshot. By default it takes none. Under **Support** set per agent which
+text file types it takes (e.g. `.txt`, `.log`, `.toml`), whether it takes images (PNG, JPEG, WebP), how large a file may
+be (5 MB, at most 20), how many come with a message (5, at most 10) and how much room all its files get (200 MB, at most
+2000; when it is full, files older than an hour make room). The manager cannot change this.
+
+```bash
+curl https://your-plainboard/api/v1/support/limits -H "Authorization: Bearer pbsa_..."
+curl https://your-plainboard/api/v1/support/requests -H "Authorization: Bearer pbsa_..." \
+  -F question="Why does it crash?" -F conversation=discord-123 -F wait=30 -F "file=@latest.log" -F "file=@error.png"
+curl https://your-plainboard/api/v1/support/messages -H "Authorization: Bearer pbsa_..." \
+  -F 'payload={"conversation": "thread-1", "messages": [{"id": "7", "text": "help"}, {"id": "8", "text": ""}]}' \
+  -F "files[1]=@latest.log"
+```
+
+`limits` tells the bot what is accepted, so it downloads nothing for nothing. With `messages`, `files[<n>]` belongs to
+the message at position n, counted from 0. A question or message may be only a file. The answer has two more fields:
+
+```json
+{"files": [{"message": 0, "message_id": "", "file": 0, "name": "latest.log", "size": 48213, "kind": "text"}],
+ "files_refused": [{"message": 0, "message_id": "", "file": 1, "name": "world.zip", "size": 9120, "kind": "", "code": "type_not_allowed", "text": "This type of file is not accepted."}]}
+```
+
+`file` is the position among the files of that message. Codes: `type_not_allowed`, `images_off`, `too_large`, `too_many`,
+`empty`, `not_text`, `not_an_image`, `image_too_large` (over 24 megapixels or 10,000 pixels a side), `storage_full`. A
+refused file never fails the question. A message without text none of whose files was taken is left out; a question like
+that gets status 422 with the same `files_refused`. A whole call may have 64 MB, else it is refused with 413.
+
+Files come from strangers, so their content counts, not only their name: text must be text, images are redrawn and
+scaled down, archives are never unpacked. The agent treats them as data, reads only those of its own conversation, and
+nobody can open them through a link. They are deleted with their messages (after the agent's days to keep), and with the
+agent or the project.
 
 ## MCP server: PlainBoard in your own AI client
 

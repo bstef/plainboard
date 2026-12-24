@@ -2762,7 +2762,7 @@ class RunManager:
             pack={"workspace": workspace_path(project, agent)}, here={"agent": agent.id, "command": script}, seconds=limit, agent_id=agent.id, task_id=task_id,
         )  # fmt: skip
         if state is None:
-            return await self.start_job(s, project, agent, script, assignment_id)
+            return await self.start_job(s, project, agent, script, assignment_id, {"PLAINBOARD_BUILD": key})  # a pb-build in it only runs what it is given
         return await job_service.add(s, project.id, agent.id, key, script, state.log_path, assignment_id)
 
     async def stop_job(self, s: AsyncSession, job: Job, *, settle: bool = True, by: str = "") -> bool:
