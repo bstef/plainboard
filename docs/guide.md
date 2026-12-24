@@ -885,6 +885,12 @@ You ──chat──▶ Manager ──delegate──▶ Agent A ─┐
 - **Your decisions**: the manager can ask you on a ticket, e.g. to choose between two design
   proposals with screenshots. Pick an option with one click, answer in your own words, or discuss it
   in chat. The ticket is marked until you have decided.
+- **Optional decisions** don't hold up the work: the manager says what it would choose, and
+  everything that doesn't depend on your answer goes on. If you don't choose, the manager decides:
+  when the time limit it may have set has passed, otherwise at the latest when the team has nothing
+  else to do. You can choose until it has decided, and the ticket says what it chose and why. What
+  can't be undone, costs money, deletes data or is reserved for you (say so in a standing rule)
+  stays a normal decision, which only you can answer.
 - You can chat with any agent directly; the full-page **Chat** view lists all conversations.
 
 ## Token efficiency

@@ -365,13 +365,13 @@ async def idle_in_progress(session: AsyncSession, project_id: int) -> list[Task]
 
 async def untouched(session: AsyncSession, project_id: int, statuses: tuple[str, ...]) -> list[Task]:
     """Tickets in these columns that nothing is happening on and that aren't waiting for the user:
-    no turn, no open assignment, no branch on its way, no open question."""
+    no turn, no open assignment, no branch on its way, no open question (an optional one keeps nobody waiting)."""
     tasks = [t for status in statuses for t in await list_tasks(session, project_id, status=status) if not t.user_action]
     if not tasks:
         return []
     busy = {
         *await session.scalars(select(Run.task_id).where(Run.project_id == project_id, Run.status.in_(ACTIVE_RUN_STATUSES))),
-        *await session.scalars(select(Decision.task_id).where(Decision.project_id == project_id, Decision.status == DecisionStatus.OPEN)),
+        *await session.scalars(select(Decision.task_id).where(Decision.project_id == project_id, Decision.status == DecisionStatus.OPEN, ~Decision.optional)),
         # An assignment stays open while it waits for its jobs, a branch is in flight until it has landed.
         *await session.scalars(select(Assignment.task_id).where(Assignment.project_id == project_id, Assignment.status.in_(OPEN_ASSIGNMENT_STATUSES))),
         *await session.scalars(select(Landing.task_id).where(Landing.project_id == project_id, Landing.status.in_(LANDING_IN_FLIGHT))),
@@ -653,9 +653,9 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
     ids = [t.id for t in tasks]
     comments = dict((await session.execute(select(Comment.task_id, func.count()).where(Comment.task_id.in_(ids)).group_by(Comment.task_id))).all())
     files = dict((await session.execute(select(Attachment.task_id, func.count()).where(Attachment.task_id.in_(ids)).group_by(Attachment.task_id))).all())
-    decisions = dict(
-        (await session.execute(select(Decision.task_id, func.count()).where(Decision.task_id.in_(ids), Decision.status == DecisionStatus.OPEN).group_by(Decision.task_id))).all()
-    )
+    decisions: dict[int, list[Decision]] = {}
+    for decision in await session.scalars(select(Decision).where(Decision.task_id.in_(ids), Decision.status == DecisionStatus.OPEN)):
+        decisions.setdefault(decision.task_id, []).append(decision)
     active: dict[int, set[int]] = {}
     for task_id, agent_id in (
         await session.execute(
@@ -691,7 +691,9 @@ async def task_outs(session: AsyncSession, tasks: list[Task]) -> list[TaskOut]:
         item.attachment_count = files.get(task.id, 0)
         item.active_agent_ids = sorted(active.get(task.id, set()))
         item.manager_active = task.id in manager_busy
-        item.open_decisions = decisions.get(task.id, 0)
+        asked = decisions.get(task.id, [])
+        item.open_decisions, item.open_optional_decisions = len(asked), sum(d.optional for d in asked)
+        item.decide_by = min((d.decide_by for d in asked if d.optional and d.decide_by), default=None)
         if found := linked.get(task.id):
             issue, source = found
             item.issue = TaskIssue(id=issue.id, title=issue.title, url=issue.url, number=issue.number, source_name=source.name, source_kind=source.kind)
