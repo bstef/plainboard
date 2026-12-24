@@ -65,7 +65,7 @@ AGENT = {"created_by_agent_id": "agents"}
 # builds (#299: like trains; the switch for build servers starts off, they are this side's),
 # idea_changes (what can be undone right now: its ids are this side's), promotions (#129: like landings and trains, the flow of this side), action_runs (#213: runs of this side, like jobs), dashboard_values and dashboard_points (#217: fetched anew on the other side), and support_requests, support_messages and support_files (#253, #256, #318: questions answered here, with this side's provider sessions).
 TABLES: tuple[Table, ...] = (
-    Table("projects", sealed=("github_token_enc",), reset={"workspace_path": None, "account_id": None, "account_ids": [], "blocked_account_ids": None, "runner_id": None, "owner_id": None, "build_settings": None}),
+    Table("projects", sealed=("github_token_enc",), reset={"workspace_path": None, "account_id": None, "account_ids": [], "blocked_account_ids": None, "runner_id": None, "owner_id": None, "build_settings": None, "build_watch": None}),
     Table("agents", reset={"account_id": None, "team_pause": False}, late={"doc_site_id": "doc_sites"}),
     Table("repositories", sealed=("token_enc", "ssh_key_enc"), reset={"tidied_at": None, "tidy_listed": None, "failing_told_at": None, "slow_told_at": None, "slow_told_seconds": None, "checks_baseline_at": None}),
     Table("mcp_servers", sealed=("env_enc", "headers_enc")),

@@ -262,6 +262,9 @@ class Project(Timestamps, Base):
     issue_settings: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     # Building on build servers (#299, services/builds.settings_of). None: the defaults, off.
     build_settings: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    # Whether its manager has to hear that no build server is left (orchestration/build_watch.py): the last usable ones
+    # ``servers`` [{id, name}], ``told`` (since when the manager knows), ``losses`` (when it was told lately). Empty: it never had one.
+    build_watch: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     # What answers people's questions (orchestration/questions.py). Empty: the default (questions.DEFAULT_*).
     ask_provider: Mapped[str] = mapped_column(String(50), default="", server_default="")
     ask_model: Mapped[str] = mapped_column(String(100), default="", server_default="")

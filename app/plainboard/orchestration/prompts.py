@@ -353,8 +353,8 @@ REPO_ACCESS_NOTES = {
 
 BUILDS = """\
 Run heavy builds, tests and linters as `pb-build -- <command>`, long ones within start_job. It builds your clone as it
-is, uncommitted work included; `pb-build --help` tells how files, variables and other clones go along. Dev servers,
-previews, publishing and deploying run without it."""
+is, uncommitted work included; `pb-build --help` tells how files, variables and other clones go along, and of --no-local
+(only on a build server). Dev servers, previews, publishing and deploying run without it."""
 
 
 def repos_block(repos: list[Repository], workspace: str) -> str:
@@ -898,6 +898,29 @@ def build_environment_fails(own_image: bool, falls_back: bool, output: str) -> s
         f"and {until}. Fix the setup script (update_project){' or have the user change the image' if own_image else ''}; it is tried again once it changed. "
         f"End of its output:\n{output.strip()[-1500:] or '(none)'}"
     )
+
+
+def _server_name(name: str) -> str:
+    return f'"{truncate(" ".join(name.split()), 60)}"'
+
+
+def no_build_server(gone: list[tuple[str, str]], since: datetime, falls_back: bool, slots: int, again: bool) -> str:
+    """``gone``: the project's last usable servers, and why each is not any more."""
+    if not falls_back:
+        now = "They wait until one is usable again, and nothing lands meanwhile (project settings, Builds: When no server is there)"
+    elif slots:
+        now = f"They run on the project's runner now, at most {slots} at once there for all its projects, so they can wait long for their turn"
+    else:
+        now = "The project's runner takes none either (its limit is 0), so they wait until one is usable again"
+    return (
+        f"This project has had no usable build server since {since:%d %b %H:%M} UTC. {'; '.join(f'{_server_name(name)}: {why}' for name, why in gone)}. "
+        f"This is about builds, quick checks and check runs. {now}. Waiting is no hang: don't stop them or start them again. "
+        f"Tell the user, who can see to the server. You hear once when one is usable again{' and has stayed for a while, as this happened before within a day' if again else ''}."
+    )
+
+
+def build_server_back(names: list[str], away: float) -> str:
+    return f"This project has a usable build server again ({', '.join(map(_server_name, names[:3]))}), after {duration(away)} without one: builds and check runs go there."
 
 
 def leftovers_stopped(items: list[str]) -> str:
