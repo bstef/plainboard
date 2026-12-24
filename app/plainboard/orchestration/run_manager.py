@@ -1945,6 +1945,7 @@ class RunManager:
                     prepared = await self._prepare(run_id, before)
                 if prepared is not None:
                     spec, ctx = prepared
+                    self._tokens[ctx.token] = ctx  # only here: _prepare can still break when its session closes, and nobody would take it back
                     await self._sync_uploads(ctx.project_id, spec.prompt)
                 return prepared
             except BaseException as exc:
@@ -2214,7 +2215,6 @@ class RunManager:
                 skills=await skill_service.specs_for_agent(s, agent),
                 env={"PLAINBOARD_AGENT": str(agent.id), **self.builds.agents.environment(project, agent, f"run:{run.id}")},  # what the turn leaves running is found by it (_leftovers)
             )
-            self._tokens[ctx.token] = ctx
             return spec, ctx
 
     async def _fresh_session(self, spec: RunSpec, ctx: RunContext) -> RunSpec:

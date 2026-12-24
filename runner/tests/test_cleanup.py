@@ -497,6 +497,64 @@ def test_an_urgent_cleanup_runs_while_another_one_holds_the_lock(ws, tmp_path):
     assert asyncio.run(scenario()).freed > 0 and not (repo / "target").exists()
 
 
+def test_a_start_waits_for_a_cleanup_the_app_gave_up_on_and_nothing_more_goes_there(ws, tmp_path, monkeypatch):
+    import asyncio
+    import secrets
+    import threading
+
+    from plainboard_protocol import Credentials, JobSpec, RunSpec, WorkspaceSpec
+
+    from plainboard_runner import jobs, main, workspace
+
+    monkeypatch.setattr(workspace, "WORKSPACES_ROOT", ws)
+    turns, late = [], secrets.token_hex(8)
+
+    async def prepare(spec, credentials):
+        turns.append(spec.path)
+        raise workspace.WorkspaceError("far enough")
+
+    monkeypatch.setattr(main, "prepare_workspace", prepare)
+    monkeypatch.setattr(main, "get_provider", lambda name: None)
+    turn = RunSpec.model_construct(run_id="1", provider="fake", workspace=WorkspaceSpec(path=str(ws / "p" / "dev")), credentials=Credentials(), env={}, toolset="full")
+    folder = agent(ws, "dev")
+    repo = clone(tmp_path, folder)
+    spec = CleanupSpec(level="hard", need=10**12, folders=[CleanupFolder(path=str(folder), idle_since=0)], urgent=True)
+    deleting, release, real = threading.Event(), threading.Event(), cleanup._rmtree
+
+    def slow(path):
+        deleting.set()
+        release.wait(10)
+        return real(path)
+
+    monkeypatch.setattr(cleanup, "_rmtree", slow)
+
+    async def scenario():
+        request = asyncio.create_task(main.clean_up(spec))
+        await asyncio.to_thread(deleting.wait, 10)
+        asked = time.monotonic()  # one more, that only gets a thread after the job started
+        request.cancel()  # the app no longer waits: its gate opens
+        assert (await main.clean_up(spec)).skipped == [cleanup.BUSY]  # never two in one folder
+        monkeypatch.setattr(jobs, "CLEANUP_WAIT", 0.2)
+        with pytest.raises(ValueError, match="still deletes"):
+            await jobs.start(JobSpec(id="a1", command="true", workspace=str(folder), credentials=Credentials()))
+        monkeypatch.setattr(jobs, "CLEANUP_WAIT", 10)
+        start = asyncio.create_task(jobs.start(JobSpec(id=late, command="sleep 5", workspace=str(folder), credentials=Credentials())))
+        begins = asyncio.create_task(main._execute(turn, asyncio.Queue()))
+        await asyncio.sleep(0.3)
+        assert not start.done() and not turns
+        release.set()
+        await asyncio.wait_for(asyncio.gather(start, begins), 10)
+        assert turns == [str(folder)]
+        left = {p.name for p in (repo / "target", repo / "node_modules") if p.exists()}
+        assert len(left) == 1  # what it deleted then is gone, the next one stayed
+        assert not cleanup.run(spec, asked=asked).items
+        assert {p.name for p in (repo / "target", repo / "node_modules") if p.exists()} == left
+        jobs.stop(late)
+        await asyncio.sleep(0.3)
+
+    asyncio.run(scenario())
+
+
 def test_a_listing_answers_in_time_when_the_checks_before_the_sizes_are_slow(ws, tmp_path, monkeypatch):
     import threading
 

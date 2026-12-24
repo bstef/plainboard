@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -78,6 +79,7 @@ class _Round:
     total: int
     used: int
     target: float
+    began: float  # time.monotonic() of the look it counts from
     result: CleanupResult = field(default_factory=CleanupResult)
     blocked: bool = False  # a folder or the runner was taken, or a step failed or hangs: again soon
     over: bool = False
@@ -108,6 +110,8 @@ class CleanupWatcher:
         self._emergency_after: dict[int | None, datetime] = {}  # not again before
         self._emergency_told: dict[int | None, datetime] = {}
         self._tasks: dict[tuple[str, int | None], asyncio.Task[None]] = {}  # what the looks started, by kind and runner
+        # Agent folders where what no process uses went just now: when (time.monotonic) and how much. Not again in the same round.
+        self._emptied: dict[str, tuple[float, int]] = {}
         self._steps: set[asyncio.Task[None]] = set()  # the emergency's deletions; one that hangs outlives its round
         self._trim_at: dict[int | None, datetime] = {}
         self._details_at: datetime | None = None
@@ -250,6 +254,7 @@ class CleanupWatcher:
         except RunnerError as exc:
             log.warning("Disk of runner %s not read: %s", runner_id, exc)
             return min(storage.ALERT_SECONDS, self._interval)
+        read = time.monotonic()
         volume = cleanup_service.workspace_volume(machine, get_config().workspaces_root)
         forecast = None
         if self._runs.gate.drains:
@@ -259,7 +264,7 @@ class CleanupWatcher:
             self._keep_measure(runner_id, machine)
             after = self._emergency_after.get(runner_id)
             if settings["cleanup"] and f.percent >= storage.limit(settings, "storage_emergency_percent") and (after is None or now >= after):
-                self._start("emergency", runner_id, lambda: self._emergency(runner_id, client, f, machine, settings, now))
+                self._start("emergency", runner_id, lambda: self._emergency(runner_id, client, f, machine, settings, now, read))
             if not self._runs_now("emergency", runner_id):
                 self._start("disk", runner_id, lambda: self._disk(runner_id, client, f, machine, settings, now))
         if settings["cleanup"] and cleanup_service.memory_short(machine, settings):
@@ -541,7 +546,7 @@ class CleanupWatcher:
         log.info("Swept unused build outputs on runner %s: %d bytes", runner_id, result.freed)
         return result.freed
 
-    async def _emergency(self, runner_id: int | None, client: Any, f: storage.Forecast, machine: MachineUsage, settings: dict, now: datetime) -> None:
+    async def _emergency(self, runner_id: int | None, client: Any, f: storage.Forecast, machine: MachineUsage, settings: dict, now: datetime, read: float) -> None:
         """Nearly full: delete what is made again when needed, down to the target, and say exactly what. Step by step, a few
         at once, without a listing or sizes measured before: old logs and cache files, removed agents' folders and build
         outputs of members idle for a day, the shared caches, then what no process uses in the folders where no turn or job
@@ -559,7 +564,7 @@ class CleanupWatcher:
         folders.sort(key=lambda x: -sizes.get(x.path, 0))
         long = cleanup_service._unix(now) - storage.EMERGENCY_IDLE.total_seconds()
         free = f.total - f.used
-        cleaning = _Round(f.total, f.used, storage.limit(settings, "storage_notify_percent"))
+        cleaning = _Round(f.total, f.used, storage.limit(settings, "storage_notify_percent"), read)
 
         async def shared() -> CleanupResult:
             return await client.clean_up(CleanupSpec(level="soft", need=cleaning.need, urgent=True))
@@ -591,7 +596,8 @@ class CleanupWatcher:
         if after.used >= f.used and not cleaning.blocked:
             self._emergency_after[runner_id] = now + storage.EMERGENCY_AGAIN
         if after.percent >= storage.limit(settings, "storage_emergency_percent"):
-            self._drain(runner_id, client, [x for x in folders if x.locked and sizes.get(x.path, storage.SMALL) >= storage.SMALL], agents, projects, after, settings)
+            waiting = [x for x in folders if x.locked and sizes.get(x.path, storage.SMALL) >= storage.SMALL and self._emptied_since(x.path, read) is None]
+            self._drain(runner_id, client, waiting, agents, projects, after, settings)
         told = self._emergency_told.get(runner_id)
         first = told is None or now - told >= storage.EMERGENCY_TOLD
         if first or result.freed:
@@ -642,7 +648,7 @@ class CleanupWatcher:
 
     async def _free(self, client: Any, cleaning: _Round, x: CleanupFolder, level: Literal["soft", "hard"]) -> CleanupResult:
         """One agent's folder. ``soft``: of members idle for a day or removed ones; ``hard``: what no process uses, where no
-        turn or job runs."""
+        turn or job runs. A folder that waits for its gap has it now; what went in one since the round began does not go twice."""
         gate = self._runs.gate
         if gate.held(x.path):  # a turn starts there or something else deletes there
             cleaning.blocked = True
@@ -652,7 +658,24 @@ class CleanupWatcher:
                 used = await cleanup_service.busy_agents(s) if level == "soft" else await cleanup_service.working_agents(s)
                 if x.path in await cleanup_service.agent_folders(s, used, get_config().workspaces_root):
                     return CleanupResult()
-            return await client.clean_up(CleanupSpec(level=level, need=max(1, cleaning.need), folders=[x], urgent=True))
+            if level == "hard":
+                waited = x.path in gate.drains
+                if waited:
+                    await gate.drain(x.path)
+                freed = self._emptied_since(x.path, cleaning.began)
+                if waited or freed is not None:  # told on its own (``_drained``)
+                    cleaning.used = max(0, cleaning.used - (freed or 0))
+                    cleaning.blocked |= freed is None
+                    return CleanupResult()
+            result = await client.clean_up(CleanupSpec(level=level, need=max(1, cleaning.need), folders=[x], urgent=True))
+            if level == "hard" and result.skipped != BUSY:
+                self._emptied[x.path] = (time.monotonic(), result.freed)
+            return result
+
+    def _emptied_since(self, folder: str, since: float) -> int | None:
+        """The bytes that went there if what no process uses was deleted since then."""
+        at, freed = self._emptied.get(folder, (0.0, 0))
+        return freed if at > since else None
 
     def _drain(self, runner_id: int | None, client: Any, folders: list[CleanupFolder], agents: list[Agent], projects: list[Project], f: storage.Forecast, settings: dict) -> None:
         """Still nearly full after all else: what no process uses in the folders of members at work goes in the gap before
@@ -669,6 +692,8 @@ class CleanupWatcher:
                 continue
 
             async def work(drain: cleanup_service.Drain, x: CleanupFolder = x, agent: Agent = agent) -> None:
+                if self._emptied_since(x.path, drain.since) is not None:
+                    return
                 volume = cleanup_service.workspace_volume(await client.usage(), root)
                 need = cleanup_service.need(volume.total, volume.free, target) if volume else 0
                 if need <= 0:
@@ -677,6 +702,8 @@ class CleanupWatcher:
                     if agent.id in await cleanup_service.working_agents(s, servers=False):  # a server: the runner keeps what it uses
                         return
                 result = await client.clean_up(CleanupSpec(level="hard", need=need, folders=[x.model_copy(update={"locked": False})], urgent=True))
+                if result.skipped != BUSY:
+                    self._emptied[x.path] = (time.monotonic(), result.freed)
                 if result.items:
                     await self._drained(agent, result, f, settings)
 

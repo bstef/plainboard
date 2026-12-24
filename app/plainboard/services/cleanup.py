@@ -153,7 +153,7 @@ class Gate:
                     while time.monotonic() < until and await self._working(agent_id):
                         await asyncio.sleep(POLL)
                 if not await self._working(agent_id):
-                    await self._drain(folder)
+                    await self.drain(folder)
             yield
 
     async def idle(self) -> None:
@@ -164,13 +164,14 @@ class Gate:
             async with self._lock(folder):
                 drain = self.drains.get(folder)
                 if drain is not None and not await self._working(drain.agent_id):
-                    await self._drain(folder)
+                    await self.drain(folder)
 
     def forget(self, runner_id: int | None) -> None:
         for folder in [f for f, d in self.drains.items() if d.runner_id == runner_id]:
             del self.drains[folder]
 
-    async def _drain(self, folder: str) -> None:
+    async def drain(self, folder: str) -> None:
+        """The one waiting there goes now; the folder is closed already."""
         drain = self.drains.pop(folder)
         try:
             await drain.work(drain)
