@@ -819,6 +819,54 @@ def test_near_full_build_outputs_of_a_member_at_work_go_in_the_gap_after_its_job
     assert "gap" in [c["level"] for c in client.get("/api/usage").json()["cleanups"]]
 
 
+@pytest.mark.parametrize("first", ["gap", "round"])
+def test_the_gap_and_the_emergency_round_never_clean_the_same_folder_twice(client, project, monkeypatch, first):
+    import asyncio
+
+    monkeypatch.setattr(storage, "EMERGENCY_AT_ONCE", 1)
+    pid, slug = project["id"], project["slug"]
+    wait_for(lambda: idle(client, pid))
+    manager = agents_by_slug(client, pid)["manager"]
+    fake, watcher, gate = client.app_ref.state.runner, client.app_ref.state.cleanup, client.app_ref.state.runs.gate
+    fake.machine_usage = MachineUsage(volumes=[_volume(98)])
+    folder = f"/workspaces/{slug}/manager"
+    job = _job(client, manager["id"], pid)
+    _tick(client)
+    assert folder in gate.drains
+    _end_job(client, job)
+    at_once, real_idle = [], gate.idle
+
+    async def scenario():
+        cleaned = asyncio.Event()
+
+        async def urgent(spec):
+            if not spec.folders:  # the round's first step: held until the gap is over
+                if first == "gap":
+                    await asyncio.wait_for(cleaned.wait(), 5)
+                    while gate.held(folder):
+                        await asyncio.sleep(0.01)
+                return CleanupResult()
+            assert gate.held(folder) and not at_once
+            at_once.append(folder)
+            await asyncio.sleep(0.05)
+            at_once.clear()
+            cleaned.set()
+            return CleanupResult(freed=2 * GB, items=[CleanedItem(path=f"{folder}/repo/target", what="build", bytes=2 * GB)])
+
+        async def idle_later():
+            await asyncio.wait_for(cleaned.wait(), 5)
+            await real_idle()
+
+        fake.urgent = urgent
+        if first == "round":
+            monkeypatch.setattr(gate, "idle", idle_later)
+        await watcher.tick(utcnow() + timedelta(minutes=5))
+
+    client.portal.call(scenario)
+    assert [f.path for s in fake.cleanups for f in s.folders] == [folder] and not gate.drains
+    assert [c["level"] for c in client.get("/api/usage").json()["cleanups"] if c["freed"]] == ["gap"]
+
+
 def test_a_listing_on_a_busy_machine_says_that_it_still_measures_or_how_old_it_is():
     import asyncio
 
