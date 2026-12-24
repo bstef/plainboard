@@ -43,7 +43,7 @@ from pathlib import Path
 
 from plainboard_protocol import QUICK_CHECK_FOLDER, SCRATCH, CandidatesSpec, CleanedItem, CleanupCandidate, CleanupFolder, CleanupResult, CleanupSpec, DeleteSpec, TrimSpec, UnpushedSpec, UnpushedWork
 
-from . import config, disk, jobs
+from . import config, deletions, disk, jobs
 from .usage import folder_of
 
 log = logging.getLogger(__name__)
@@ -59,6 +59,7 @@ CACHES = (".cargo/registry/cache", ".npm/_cacache", ".cache/pip", ".cache/yarn")
 CACHE_UNUSED_DAYS = {"soft": 30, "hard": 7}
 SEARCH_DEPTH = 3  # clones are searched this deep below an agent's folder
 GIT_TIMEOUT = 300
+BUSY = "a cleanup runs already"  # the app knows this answer and asks again soon
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -395,14 +396,16 @@ def _valid(entry: CleanupFolder) -> Path | None:
     return path
 
 
-def run(spec: CleanupSpec, now: float | None = None) -> CleanupResult:
+def run(spec: CleanupSpec, now: float | None = None, asked: float | None = None) -> CleanupResult:
     """``spec.urgent`` (nearly full): nothing is measured first; the app sends one folder at a time, so that one that hangs
-    holds up no other, and none for the logs and caches."""
+    holds up no other, and none for the logs and caches. ``asked``: when the request came (``time.monotonic``); where a turn
+    or job was started since, nothing goes any more (deletions.py)."""
     now = now or time.time()
+    asked = time.monotonic() if asked is None else asked
     result = CleanupResult()
     if not (spec.urgent and spec.folders):
         _run_shared(spec, now, result)
-    _run_folders(spec, now, result)
+    _run_folders(spec, now, asked, result)
     forget_sizes([i.path for i in result.items])
     log.info("Cleaned up %d bytes (%s%s, %d items)", result.freed, spec.level, ", urgent" if spec.urgent else "", len(result.items))
     return result
@@ -431,7 +434,7 @@ def _run_shared(spec: CleanupSpec, now: float, result: CleanupResult) -> None:
                 _unlink(path, result)
 
 
-def _run_folders(spec: CleanupSpec, now: float, result: CleanupResult) -> None:
+def _run_folders(spec: CleanupSpec, now: float, asked: float, result: CleanupResult) -> None:
     unused_only = spec.urgent and spec.level == "hard"
     min_idle = 0 if unused_only else MIN_IDLE_SECONDS[spec.level]
     for entry in sorted(spec.folders, key=lambda f: (not f.orphan, f.idle_since)):
@@ -446,22 +449,36 @@ def _run_folders(spec: CleanupSpec, now: float, result: CleanupResult) -> None:
         if entry.locked or (not unused_only and str(folder) in busy_folders()):
             result.skipped.append(f"{folder}: in use")
             continue
-        if unused_only:
-            for path in sorted(build_outputs(folder, "hard"), key=lambda p: -_sizes.get(str(p), (0, 0.0))[0]):
-                if result.freed >= spec.need:
-                    break
-                if _unused(path, _cwds(), _opened()):  # right before each: deleting the one before can take a while
-                    _remove([path], "build", result)
-                else:
-                    result.skipped.append(f"{path}: in use")
-            continue
-        if entry.orphan:
-            reason = unpushed(folder)
-            if reason is None:
-                _remove([folder], "folder", result)
-                continue
+        with deletions.claim(folder) as free:
+            if free:
+                _run_folder(spec, entry, folder, asked, result)
+            else:
+                result.skipped.append(BUSY)
+
+
+def _run_folder(spec: CleanupSpec, entry: CleanupFolder, folder: Path, asked: float, result: CleanupResult) -> None:
+    unused_only = spec.urgent and spec.level == "hard"
+    if entry.orphan and not unused_only:
+        reason = unpushed(folder)
+        if reason is None and not deletions.overtaken(folder, asked):
+            _remove([folder], "folder", result)
+            return
+        if reason is not None:
             result.skipped.append(f"{folder}: kept, {reason}")
-        _remove(build_outputs(folder, spec.level), "build", result)
+    outputs = build_outputs(folder, spec.level)
+    if unused_only:
+        outputs = sorted(outputs, key=lambda p: -_sizes.get(str(p), (0, 0.0))[0])
+    for path in outputs:
+        if unused_only and result.freed >= spec.need:
+            break
+        # Right before each: deleting the one before can take a while.
+        if unused_only and not _unused(path, _cwds(), _opened()):
+            result.skipped.append(f"{path}: in use")
+        elif deletions.overtaken(folder, asked):
+            result.skipped.append(f"{folder}: in use")
+            break
+        else:
+            _remove([path], "build", result)
 
 
 # --- candidates for the manager ---------------------------------------------------------------
@@ -1086,10 +1103,11 @@ def trim(spec: TrimSpec, sizes: dict[Path, int] | None = None) -> CleanupResult:
     return result
 
 
-def delete(spec: DeleteSpec) -> CleanupResult:
+def delete(spec: DeleteSpec, asked: float | None = None) -> CleanupResult:
     """Delete chosen candidates: each is looked at again first. Busy and unsure ones only with ``force``,
     never what holds unpushed work, nor what is in use (``locked``: a turn or job runs in its folder, a process works in
-    it or uses it), not even with ``force``. ``unused``: only build outputs no process uses now."""
+    it or uses it), not even with ``force``. ``unused``: only build outputs no process uses now. ``asked``: see ``run``."""
+    asked = time.monotonic() if asked is None else asked
     paths = [os.path.normpath(os.path.expanduser(p)) for p in spec.paths]
     found = {c.path: c for c in candidates(CandidatesSpec(folders=spec.folders), only=set(paths), sizes=False)}
     result = CleanupResult()
@@ -1103,14 +1121,16 @@ def delete(spec: DeleteSpec) -> CleanupResult:
             result.skipped.append(f"{path}: in use" + (f" ({c.why})" if c.why else ""))  # not even with force
         elif spec.unused and (c.what != "build" or not c.unused):
             result.skipped.append(f"{path}: in use" if c.what == "build" else f"{path}: no build output")
-        elif spec.unused:
-            _remove([Path(path)], c.what, result)
-        elif c.safety != "safe" and not spec.force:
+        elif c.safety != "safe" and not spec.force and not spec.unused:
             result.skipped.append(f"{path}: {c.safety}{', ' + c.why if c.why else ''}; force=true deletes it anyway")
-        elif c.what == "workdir":
-            _remove_workdir(Path(path), result)
         else:
-            _remove([Path(path)], c.what, result)
+            with deletions.claim(path) as free:
+                if not free or deletions.overtaken(path, asked):
+                    result.skipped.append(f"{path}: " + ("in use" if free else BUSY))
+                elif c.what == "workdir":
+                    _remove_workdir(Path(path), result)
+                else:
+                    _remove([Path(path)], c.what, result)
     forget_sizes([i.path for i in result.items])
     log.info("Deleted %d bytes on request (%d items)", result.freed, len(result.items))
     return result
