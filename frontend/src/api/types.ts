@@ -2124,6 +2124,16 @@ export interface SupportAgent {
   batch_seconds: number;
   /** Its messages and requests are deleted after this. */
   keep_days: number;
+  /** Text files people may send with a question, as endings (".log"); none by default. */
+  file_types: string[];
+  /** Whether it takes images (PNG, JPEG, WebP). */
+  images: boolean;
+  /** Per file, 1-20. */
+  max_file_mb: number;
+  /** Per message, 1-10. */
+  max_files: number;
+  /** All its files together, 10-2000; when full, files older than an hour go. */
+  files_storage_mb: number;
   webhook_url: string;
   webhook_secret: string;
   /** The key's last 4 characters; null: no key. */

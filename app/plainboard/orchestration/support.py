@@ -27,6 +27,7 @@ import asyncio
 import logging
 import secrets
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -36,7 +37,7 @@ from plainboard_protocol import ProviderInfo, RunSpec, ToolBridgeSpec, Workspace
 from sqlalchemy import select
 
 from ..config import get_config
-from ..models import Agent, Project, Run, RunStatus, RunTrigger, SupportAgent, SupportRequest, utcnow
+from ..models import Agent, Project, Run, RunStatus, RunTrigger, SupportAgent, SupportFile, SupportRequest, utcnow
 from ..schemas import SupportMessageIn
 from ..services import accounts as account_service
 from ..services import agents as agent_service
@@ -46,6 +47,7 @@ from ..services import permissions
 from ..services import repositories as repo_service
 from ..services import settings as settings_service
 from ..services import support as support_service
+from ..services import support_files
 from ..services.errors import ServiceError
 from ..services.util import truncate
 from ..tools import registry
@@ -70,6 +72,8 @@ class Turn:
     request_id: int
     support_agent_id: int
     name: str
+    conversation: str = ""
+    images: bool = False  # its model sees images
 
 
 class Support:
@@ -83,23 +87,33 @@ class Support:
         self._due: dict[int, tuple[float, float]] = {}  # request id -> (monotonic time its turn may begin, at the latest)
         self._sooner: dict[int, asyncio.Event] = {}  # request id -> set when its due time changed
         self._slots: dict[int, asyncio.Semaphore] = {}  # support agent -> its turns at once
+        self._intake = asyncio.Lock()  # one call's files at a time are checked and stored: bounds the memory they take
 
     # --- the API's side ------------------------------------------------------------------------------------------
 
-    async def ask(self, s, agent: SupportAgent, question: str, conversation: str) -> SupportRequest:
+    async def ask(self, s, agent: SupportAgent, question: str, conversation: str, uploads: Sequence[support_files.Upload] = ()) -> SupportRequest | None:
         """Takes the question and starts its turn in the background; in a conversation it is a message answered at
-        once, together with what came before (or right after the turn of the conversation that runs)."""
+        once, together with what came before (or right after the turn of the conversation that runs). None: there was
+        no text and none of its files was taken (``Upload.row``), so nothing is asked."""
         self.runs.require_runner()
         conversation = conversation.strip()
         if conversation:
-            stored, request, limited = await self.messages(s, agent, conversation, [SupportMessageIn(text=question)], delay=0)
+            if uploads and (agent.id, conversation) not in self._waiting:
+                await support_service.check_rate(s, agent)  # refused before the files are kept: the bot sends them again
+            stored, request, limited = await self.messages(s, agent, conversation, [SupportMessageIn.model_construct(text=question)], delay=0, uploads=uploads)
             if limited:
                 raise limited
-            return request
+            return request if stored else None
         await support_service.check_rate(s, agent)
-        return await self._new(s, agent, "", question.strip(), "", 0)
+        if not uploads:
+            return await self._new(s, agent, "", question.strip(), "", 0)
+        async with self._intake, support_files.Intake(s, agent) as intake:
+            files = await intake.take(uploads, "")
+            if not question.strip() and all(f.refused for f in files):
+                return None
+            return await self._new(s, agent, "", question.strip(), "", 0, files)
 
-    async def messages(self, s, agent: SupportAgent, conversation: str, messages: list[SupportMessageIn], *, answer: bool = True, delay: int | None = None):
+    async def messages(self, s, agent: SupportAgent, conversation: str, messages: list[SupportMessageIn], *, answer: bool = True, delay: int | None = None, uploads: Sequence[support_files.Upload] = ()):
         """Stores the messages; for an answer they join the conversation's waiting turn or make one. Returns the new
         ones, that turn (none when only read along) and, when its limits allow no turn now, why (a 429 error)."""
         if not conversation:
@@ -107,7 +121,11 @@ class Support:
         if answer:
             self.runs.require_runner()
         await support_service.check_messages(s, agent, len(messages))
-        stored = await support_service.store(s, agent, conversation, messages)
+        if uploads:
+            async with self._intake:
+                stored = await support_service.store(s, agent, conversation, messages, uploads)
+        else:
+            stored = await support_service.store(s, agent, conversation, messages)
         key = (agent.id, conversation)
         if not answer or not stored and key not in self._waiting:
             return stored, None, None
@@ -129,12 +147,19 @@ class Support:
         question = truncate("\n".join(support_service.line(m) for m in stored), 4000)
         return stored, await self._new(s, agent, conversation, question, to, delay), None
 
-    async def _new(self, s, agent: SupportAgent, conversation: str, question: str, reply_to: str, delay: int) -> SupportRequest:
+    async def _new(self, s, agent: SupportAgent, conversation: str, question: str, reply_to: str, delay: int, files: Sequence[SupportFile] = ()) -> SupportRequest:
         request = SupportRequest(
             public_id=f"sr_{secrets.token_urlsafe(18)}", project_id=agent.project_id, support_agent_id=agent.id, conversation=conversation,
             question=question, reply_to=reply_to, status=support_service.QUEUED,
         )  # fmt: skip
         s.add(request)
+        if files:
+            await s.flush()
+            for file in files:
+                file.request_id = request.id
+            s.add_all(files)
+            await s.flush()
+            request.question = support_service.with_files(question, files)
         await s.commit()
         key = (agent.id, conversation) if conversation else None
         if key:
@@ -275,20 +300,25 @@ class Support:
                 model = questions.default_model(agent.provider, catalog)
             manager = await agent_service.get_manager(s, project.id)
             session_id, session_cost = await support_service.last_session(s, agent, request.conversation, agent.provider, model)
-            prompt = request.question
-            if request.conversation:
+            prompt, short = request.question, ""
+            if not request.conversation:
+                short = await support_files.short_ones(await support_service.files_of(s, request.id))
+            else:
                 new, left_out = await support_service.take_new(s, agent, request.conversation, request.id)
                 if new:
                     prompt = support_service.batch(new, left_out)
                     request.question = truncate(prompt, 4000)
+                    short = await support_files.short_ones([f for m in new for f in m.files])
                 if session_id is None:
                     prompt = support_service.prompt(prompt, await support_service.recap(s, agent, request.conversation, request.id))
+            if short:
+                prompt = f"{prompt}\n\n{short}"
             where = self.runs.runners.where(project.id)
             account = await account_service.pick(s, agent.provider, manager, None, model=model, fresh=session_id is None, where=where)
             if account is None and (why := await account_service.shut_out(s, agent.provider, manager) or await account_service.not_signed_in(s, agent.provider, manager, where)):
                 raise ServiceError(f"The model {model} cannot run: {why}")
             values = await settings_service.get_all(s)
-            names = support_service.tool_names(agent, await _features(s, project))
+            names = support_service.tool_names(agent, await _features(s, project), await support_files.any_kept(s, agent.id, request.conversation, request.id))
             code = bool(names & set(support_service.TOOLS["code"]))
             if code:
                 credentials = await permissions.credentials(s, project, values, account_service.fields(account))
@@ -302,7 +332,7 @@ class Support:
             shown = assistant.filter_for({**credentials.secrets, **{k: v for k in keys if (v := getattr(credentials, k, None))}})
             credentials = credentials.model_copy(update={"secrets": {}})  # nothing runs a command: the project's secrets stay home
             run_id = -1 - secrets.randbelow(2**31)
-            turn = Turn(request_id=request.id, support_agent_id=agent.id, name=agent.name)
+            turn = Turn(request.id, agent.id, agent.name, request.conversation, agent.provider in support_service.IMAGE_PROVIDERS)
             ctx = RunContext(
                 run_id=run_id, project_id=project.id, agent_id=manager.id, token=secrets.token_urlsafe(32), redact=shown,
                 account_key=account.key if account else None, tools=names, support=turn,

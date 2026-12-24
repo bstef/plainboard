@@ -3125,6 +3125,12 @@ class SupportAgentUpdate(SupportAgentConfig):
     rate_per_day: int | None = Field(default=None, ge=1, le=100000)
     messages_per_day: int | None = Field(default=None, ge=1, le=1_000_000)
     keep_days: int | None = Field(default=None, ge=1, le=3650)
+    # Files with a question (services/support_files.py): endings of text files (".log"), none by default; images on their own.
+    file_types: list[Annotated[str, Field(max_length=20)]] | None = Field(default=None, max_length=50)
+    images: bool | None = None  # PNG, JPEG, WebP
+    max_file_mb: int | None = Field(default=None, ge=1, le=20)
+    max_files: int | None = Field(default=None, ge=1, le=10)  # per message
+    files_storage_mb: int | None = Field(default=None, ge=10, le=2000)  # all its files together; past it the oldest go
     webhook_url: str | None = Field(default=None, max_length=500)
 
 
@@ -3151,6 +3157,11 @@ class SupportAgentOut(ORM):
     idle_minutes: int = 10
     batch_seconds: int = 5
     keep_days: int = 30
+    file_types: list[str] = []
+    images: bool = False
+    max_file_mb: int = 5
+    max_files: int = 5
+    files_storage_mb: int = 200
     webhook_url: str
     webhook_secret: str
     key_hint: str | None = None
@@ -3201,6 +3212,51 @@ class SupportMessagesIn(BaseModel):
     wait: int = Field(default=0, ge=0, le=60)
 
 
+class SupportAskForm(SupportRequestIn):
+    """The same as multipart, with files (field ``file``): then the question may be empty."""
+
+    question: str = Field(default="", max_length=4000)
+
+
+class SupportMessageForm(SupportMessageIn):
+    text: str = Field(default="", max_length=4000)  # empty only with a file
+
+
+class SupportMessagesForm(SupportMessagesIn):
+    """The JSON form in the multipart field ``payload``; the files of its nth message (from 0) are fields ``files[n]``."""
+
+    messages: list[SupportMessageForm] = Field(min_length=1, max_length=100)
+
+
+class SupportFileOut(BaseModel):
+    """A file of the call that was taken."""
+
+    message: int = 0  # the position of its message in the call, from 0
+    message_id: str = ""  # that message's own id
+    file: int = 0  # its position among the message's files, from 0
+    name: str  # cleaned: no path, no control characters
+    size: int
+    kind: str = ""  # text | image
+
+
+class SupportFileRefused(SupportFileOut):
+    """... or not: ``code`` for the bot (services/support_files.REASONS), ``text`` in words."""
+
+    code: str
+    text: str
+
+
+class SupportLimitsOut(BaseModel):
+    """What a support agent takes, for its bot."""
+
+    file_types: list[str]  # endings of text files; empty: none
+    images: bool
+    image_types: list[str]  # endings of images; empty while images are off
+    max_file_bytes: int
+    max_files: int  # per message
+    max_request_bytes: int  # a multipart call in all
+
+
 class SupportRequestOut(BaseModel):
     id: str
     status: str  # queued | working | asking_manager | answered | no_reply | failed | cancelled
@@ -3226,3 +3282,17 @@ class SupportMessagesOut(BaseModel):
     request: SupportRequestOut | None = None  # the turn that will consider them; none: only read along, or limited
     limited: str = ""  # why no turn was started (its limits); the messages are kept for the next one
     retry_after: int = 0
+
+
+class SupportAskOut(SupportRequestOut):
+    """The answer to a question sent as multipart."""
+
+    files: list[SupportFileOut] = []
+    files_refused: list[SupportFileRefused] = []
+
+
+class SupportMessagesFilesOut(SupportMessagesOut):
+    """The answer to messages sent as multipart."""
+
+    files: list[SupportFileOut] = []
+    files_refused: list[SupportFileRefused] = []
