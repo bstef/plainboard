@@ -239,7 +239,7 @@ BRIEFING = {
   .../<id>/cancel stops one.
   Check: people can have each message checked before a turn (off by default, own model or Jev AI, under Support). Only
   then two more final statuses exist: refused (category: jailbreak, data_extraction, abuse, hate, sexual, violence, spam,
-  general_ai, other) and check_failed (ask again later). Before it is switched on, the bot must handle both like answered:
+  general_ai, off_topic, other) and check_failed (ask again later). Before it is switched on, the bot must handle both like answered:
   post answer, a sentence for the asker in their language, as a reply to reply_to; never stay silent. With any status it
   also posts the text of each entry in also_refused ([{message_id, status, category, text}]: others of the same batch) to
   its message_id. checked says complete, partial (long files only in part) or failed. A check_failed message may be sent
