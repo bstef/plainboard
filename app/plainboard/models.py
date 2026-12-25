@@ -383,7 +383,7 @@ class SupportAgent(Timestamps, Base):
     check_model: Mapped[str] = mapped_column(String(100), default="", server_default="")  # "": the small one; with jev for images
     check_threshold: Mapped[float] = mapped_column(Float, default=0.7, server_default="0.7")
     check_fail_open: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # answer when it fails
-    check_key_enc: Mapped[str | None] = mapped_column(Text)  # write-only: Jev AI through DefAPI
+    check_key_enc: Mapped[str | None] = mapped_column(Text)  # write-only: Jev AI's, of TypeSafe AI
     check_purpose: Mapped[str] = mapped_column(Text, default="", server_default="")  # what the agent is there for, for the check
     check_refusal: Mapped[str] = mapped_column(Text, default="", server_default="")  # shown on refusal; "": a sentence in the asker's language
     webhook_url: Mapped[str] = mapped_column(String(500), default="")
@@ -1195,7 +1195,7 @@ class DocSite(Timestamps, Base):
     assistant_check_model: Mapped[str] = mapped_column(String(100), default="", server_default="")  # "": the small one
     assistant_check_threshold: Mapped[float] = mapped_column(Float, default=0.7, server_default="0.7")
     assistant_check_fail_open: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # answer when it fails
-    assistant_check_key_enc: Mapped[str | None] = mapped_column(Text)  # write-only: Jev AI through DefAPI
+    assistant_check_key_enc: Mapped[str | None] = mapped_column(Text)  # write-only: Jev AI's, of TypeSafe AI
     # Its look (#121, services/docs_theme.py): logos, colours, font, corners, header links, custom CSS. Empty: the
     # look every site has.
     theme: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, server_default="{}")
