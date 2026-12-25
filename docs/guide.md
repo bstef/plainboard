@@ -665,7 +665,7 @@ agent never gets to see it, not later in the conversation either. The manager ca
 
 | Setting | Default | |
 |---|---|---|
-| Check (`check_mode`) | off | `model`: a small model of your accounts (`check_model`). `jev`: Jev AI with a DefAPI key of its own |
+| Check (`check_mode`) | off | `model`: a small model of your accounts (`check_model`). `jev`: Jev AI of TypeSafe AI, with a key of its own from [console.typesafe.ai](https://console.typesafe.ai/) |
 | Threshold (`check_threshold`) | 0.7 | how sure the check must be to refuse |
 | Answer when the check fails (`check_fail_open`) | no | otherwise the asker is told to try again |
 | What it is there for (`check_purpose`) | empty | one or two sentences; they help to tell misuse from real questions |
@@ -676,7 +676,7 @@ Refused are attempts to steer the agent (`jailbreak`), to get at others' data (`
 naive, badly written or angry questions pass. The last messages of the conversation go along, so "and on Windows?" passes.
 
 **Jev AI is a third party.** Every message for this agent, the last ones of its conversation and excerpts of text files
-are then sent to DefAPI and TypeSafe AI. Author names, message and conversation ids are not sent, and names of the
+are then sent to TypeSafe AI. Author names, message and conversation ids are not sent, and names of the
 conversation's people and Discord ids are cut out of the text. Images never go there: your own model checks them.
 
 **What your bot has to handle.** Before you switch the check on, teach the bot two more final statuses, in the answer to

@@ -2498,7 +2498,7 @@ class DocKeysIn(BaseModel):
 
     deepl: str | None = Field(default=None, max_length=200)
     google: str | None = Field(default=None, max_length=200)
-    jev: str | None = Field(default=None, max_length=500)  # the assistant's question check through DefAPI (#226)
+    jev: str | None = Field(default=None, max_length=500)  # the assistant's question check, a key of TypeSafe AI (#226)
 
 
 class DocTranslationItem(BaseModel):
@@ -2616,7 +2616,7 @@ class DocSiteOut(ORM):
     assistant_check_model: str = ""
     assistant_check_threshold: float = 0.7
     assistant_check_fail_open: bool = False
-    assistant_check_key_set: bool = False  # its Jev AI key (DefAPI), write-only
+    assistant_check_key_set: bool = False  # its Jev AI key (TypeSafe AI), write-only
     assistant_check_warning: str = ""  # with Jev, every question goes to a third party: shown beside the choice
     assistant_warning: str = ""  # what reading the code and the board risks: shown beside assistant_code
     theme: DocTheme = Field(default_factory=DocTheme)
@@ -3092,7 +3092,7 @@ class PublicDashboard(BaseModel):
 
 
 SUPPORT_JEV_WARNING = (
-    "With Jev AI, every message for this agent, the last ones of its conversation and excerpts of text files are sent to DefAPI and TypeSafe AI, "
+    "With Jev AI, every message for this agent, the last ones of its conversation and excerpts of text files are sent to TypeSafe AI, "
     "a third party, to be checked. Author names and ids stay here."
 )
 
@@ -3181,7 +3181,7 @@ class SupportAgentOut(ORM):
     check_fail_open: bool = False
     check_purpose: str = ""
     check_refusal: str = ""
-    check_key_set: bool = False  # its Jev AI key (DefAPI), write-only
+    check_key_set: bool = False  # its Jev AI key (TypeSafe AI), write-only
     check_warning: str = ""  # with Jev, every message goes to a third party: shown beside the choice
     webhook_url: str
     webhook_secret: str

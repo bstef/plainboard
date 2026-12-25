@@ -242,7 +242,7 @@ def test_jev_gets_only_text_and_needs_a_key(client, project, model, jev):
     assert "Shop help" in raw and "first" in raw and "agent: Hi someone" in raw and ":wave:" in raw
     assert not re.search(r"Annabel|Bertram|chan-77|\d{17}", raw)
     row = row_of(client, pid, agent)
-    assert row["check_model"] == "typesafe/jev-1.13" and row["check_cost_usd"] > 0 and model == []
+    assert row["check_model"] == "jev-1.16.0" and row["check_cost_usd"] > 0 and model == []
 
     # An image goes to the own model, its text to Jev; either may refuse.
     body = send(client, agent, [("a.png", picture())], question="BADIMAGE").json()

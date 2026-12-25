@@ -1608,7 +1608,7 @@ export interface DocSite {
   /** Days its visitors' questions are kept (#225). */
   assistant_keep_days: number;
   assistant_warning: string;
-  /** Its check of visitors' questions before an answer (#226): "" off, "model" (own small model) or "jev" (Jev AI via DefAPI). */
+  /** Its check of visitors' questions before an answer (#226): "" off, "model" (own small model) or "jev" (Jev AI of TypeSafe AI). */
   assistant_check: "" | "model" | "jev";
   assistant_check_model: string;
   assistant_check_threshold: number;
