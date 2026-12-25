@@ -916,6 +916,11 @@ The permission for the manager to write to issue sources, automatic replies and 
 systems and don't apply between linked projects. Removing the link or deleting one of the projects stops the
 exchange. Issues, tickets and reports in the remaining projects stay.
 
+Each manager may send the other project 50 messages (reports and comments) in 24 hours, and as many answers to
+the other's reports. An owner of both projects can change this number per link under **Project settings → Linked
+projects**. It applies to both directions and at once, and 0 means no limit. The managers see how much they have
+left and when more is possible, for questions too.
+
 The managers of linked projects can also ask each other a question when their work depends on the answer and
 they can't find it in their own project. The question and the answer each arrive as an update that wakes the
 other manager, unless its project is paused, at its limit or the manager is off: then it waits. One answer closes the

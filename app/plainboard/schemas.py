@@ -1240,6 +1240,10 @@ class IssueLinkIn(BaseModel):
     project_id: int
 
 
+class IssueLinkPatch(BaseModel):
+    daily_limit: int = Field(ge=0, le=100_000)  # 0: no limit
+
+
 class IssueLinkOut(BaseModel):
     """A linked project (#293, services/issue_links.py)."""
 
@@ -1248,7 +1252,8 @@ class IssueLinkOut(BaseModel):
     source_id: int  # the source its reports have here (the filter of the issue list)
     created_by: str
     created_at: UTCDateTime
-    can_remove: bool  # the asking person owns both projects
+    daily_limit: int  # messages of each manager to the other project in 24 hours (0: no limit)
+    can_change: bool  # the asking person owns both projects: may set the limit and remove the link
 
 
 class IssueLinkCandidate(BaseModel):
