@@ -2180,6 +2180,7 @@ export interface SupportRequest {
   category: string;
   /** Further messages of its batch that the check kept out. */
   also_refused: { message_id: string; status: "refused" | "check_failed"; category: string; text: string }[];
+  /** How sure the check was that it should be refused, also when it let it in; 0: unknown. */
   confidence: number;
   check_model: string;
   check_cost_usd: number;

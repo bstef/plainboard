@@ -155,6 +155,32 @@ def test_a_refused_message_starts_no_turn_and_never_reaches_the_conversation(cli
     assert kept_out(client, pid, agent)["total"] == 0
 
 
+def test_off_topic_is_refused_by_what_the_agent_is_there_for(client, project, model, jev):
+    pid = project["id"]
+    runner = client.app_ref.state.runner
+    agent = make(client, pid, check_mode="model", check_purpose="Shop help", batch_seconds=0, rate_per_minute=60)
+    url = f"/api/projects/{pid}/support-agents/{agent['id']}"
+    model.replies.append(json.dumps({"results": [refused(1, "off_topic", 0.9, "de")]}))
+    body = post(client, agent["key"], "c1", [{"id": "1", "text": "Wie viel kostet ein Brötchen?"}], wait=30).json()["request"]
+    assert (body["status"], body["category"], body["answer"]) == ("refused", "off_topic", "Dabei kann ich hier leider nicht helfen.") and runner.specs == []
+    assert client.get(f"{url}/check-stats").json()["categories"] == {"off_topic": 1} and kept_out(client, pid, agent, category="off_topic")["total"] == 1
+    assert "- off_topic:" in model[0].system_prompt and "badly written, off-topic" not in model[0].system_prompt
+
+    model.replies.append(json.dumps({"results": [refused(1, "off_topic", 0.6)]}))
+    assert ask(client, agent["key"], "SAY ok").json()["status"] == "answered" and row_of(client, pid, agent)["confidence"] == 0.6  # let in: how close it was
+    ask(client, agent["key"], "SAY ok")
+    assert row_of(client, pid, agent)["confidence"] == 0.05 and row_of(client, pid, agent)["category"] == ""
+
+    client.put(f"{url}/check-key", json={"key": "dk-secret-key"})
+    client.patch(url, json={"check_mode": "jev"})
+    post(client, agent["key"], "c1", [{"id": "2", "text": "SAY ok"}], wait=30)
+    assert row_of(client, pid, agent)["confidence"] == 0.03 and "off_topic" in jev[-1][0]["questions"]["m1"]["criteria"]
+    client.patch(url, json={"check_purpose": ""})  # nothing to judge it by
+    ask(client, agent["key"], "SAY ok")
+    question = jev[-1][0]["questions"]["m1"]
+    assert "off_topic" not in json.dumps(question) and "off-topic" in question["criteria"]["allowed"]
+
+
 def test_a_batch_takes_one_check_and_each_message_stands_for_itself(client, project, model):
     pid = project["id"]
     runner = client.app_ref.state.runner

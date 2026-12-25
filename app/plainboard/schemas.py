@@ -3326,7 +3326,7 @@ class SupportRequestRow(SupportRequestOut):
     model: str = ""
     cost_usd: float = 0.0  # of the turn alone
     files: list[SupportRequestFile] = []
-    confidence: float = 0.0  # of the refusal
+    confidence: float = 0.0  # how sure the check was that it is a problem, also when it let it in (of a batch the highest)
     check_model: str = ""
     check_cost_usd: float = 0.0
     check_error: str = ""  # why the check failed
