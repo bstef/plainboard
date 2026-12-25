@@ -506,6 +506,8 @@ class IssueSource(Timestamps, Base):
     kind: Mapped[str] = mapped_column(String(20))  # github | gitea | api | project (a linked one, services/issue_links.py)
     # project: the linked project, whose reports arrive here. None: that project is gone.
     peer_id: Mapped[int | None] = mapped_column(ForeignKey("projects.id", ondelete="SET NULL"), index=True)
+    # project: messages of a manager over the link in 24 hours, the same on both sides (0: no limit)
+    daily_limit: Mapped[int] = mapped_column(Integer, default=50, server_default="50")
     name: Mapped[str] = mapped_column(String(200), default="")
     repo: Mapped[str] = mapped_column(String(200), default="")  # github, gitea: owner/name
     base_url: Mapped[str] = mapped_column(String(300), default="", server_default="")  # gitea: its installation, one an admin trusts (#283)

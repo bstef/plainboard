@@ -1988,8 +1988,10 @@ export interface IssueLink {
   source_id: number;
   created_by: string;
   created_at: string;
-  /** The user owns both projects. */
-  can_remove: boolean;
+  /** Messages of each manager to the other project in 24 hours; 0: no limit. */
+  daily_limit: number;
+  /** The user owns both projects: may set the limit and remove the link. */
+  can_change: boolean;
 }
 
 export interface IssueLinks {
