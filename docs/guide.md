@@ -657,6 +657,49 @@ scaled down, archives are never unpacked. The agent treats them as data, reads o
 nobody can open them through a link. They are deleted with their messages (after the agent's days to keep), and with the
 agent or the project.
 
+## Deleting support conversations
+
+Everything of a support agent goes after its days to keep (30 by default). Someone's messages can also be deleted at once
+and for good: by people of the project under **Support**, or by the bot with the agent's key, e.g. when a message is deleted
+in Discord. No agent can do it, the manager neither.
+
+```bash
+curl -X DELETE https://your-plainboard/api/v1/support/messages/1234567890 -H "Authorization: Bearer pbsa_..."
+curl -X DELETE https://your-plainboard/api/v1/support/conversations/discord-123 -H "Authorization: Bearer pbsa_..."
+curl -X DELETE https://your-plainboard/api/v1/support/requests/sr_... -H "Authorization: Bearer pbsa_..."
+```
+
+- `messages`: the `id` your bot sent the message with. Add `?conversation=` if the same id exists in several conversations.
+- `conversations`: everything in it, also what waits or is being answered.
+- `requests`: one question and its answer; in a conversation also the messages it answered.
+- URL-encode the ids. Many clients resolve `.` and `..` in a path even when encoded: send such ids as
+  `conversations?conversation=..` or `messages?id=..`.
+- The answer is 204, also when nothing is there (any more), so the bot can simply repeat a call. It works for a
+  switched-off agent too. Afterwards the status call of a deleted request answers 404.
+
+```python
+@client.event
+async def on_raw_message_delete(event):
+    async with aiohttp.ClientSession(headers={"Authorization": f"Bearer {KEY}"}) as http:
+        await http.delete(f"{URL}/api/v1/support/messages/{event.message_id}")
+```
+
+What goes: the messages with their files, the questions, answers and check results, the transcript of the model's sessions
+on the runner, and a question passed to the manager, with the answer, in the manager's chat. An answer being written is
+stopped. If only one of its messages was deleted, the others are answered again without it, under the same request, or
+together with the next one when that already waits (then the first ends `cancelled`). After a message a turn had read is
+deleted, the conversation goes on in a new session with a recap without it. Other answers of the conversation stay: delete
+the conversation when they may quote the message.
+
+What may stay, and for how long:
+
+- Numbers without text: turns, tokens and costs, and how many were deleted today (they count against the daily limits).
+- The manager's own session, and a summary made from it, may still hold a question that was passed on with `ask_manager`,
+  as may notes or tickets the manager made of it. If the manager is answering it right now, its text goes when that turn ends.
+- On a runner that is away (or has not been updated yet) the transcript goes as soon as it is back. Claude Code deletes
+  leftover transcripts itself, by default after 30 days.
+- Your backups, and what the model's provider (and TypeSafe AI with the Jev AI check) keeps under its own terms.
+
 ## Checking questions to support agents
 
 Anyone who can write to your bot starts turns of the support agent. Under **Support** you can have every message checked

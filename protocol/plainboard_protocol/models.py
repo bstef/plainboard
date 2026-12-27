@@ -628,6 +628,15 @@ class ProjectFiles(BaseModel):
     trains: list[Annotated[str, Field(pattern=TRAIN_KEY)]] = Field(default_factory=list)  # the runner's own clones
 
 
+class SessionsDelete(BaseModel):
+    """Transcripts of provider sessions to delete for good (a deleted support conversation). A turn in ``runs`` that
+    is still ending is waited for, so that it writes none again."""
+
+    provider: str
+    sessions: list[str]
+    runs: list[str] = Field(default_factory=list)
+
+
 class TrainSpec(BaseModel):
     """Several finished branches to be checked together: merged, in order, onto the base branch in
     the runner's own clone of the repository, so that one check run covers all of them. Plain git:

@@ -386,6 +386,8 @@ class SupportAgent(Timestamps, Base):
     check_key_enc: Mapped[str | None] = mapped_column(Text)  # write-only: Jev AI's, of TypeSafe AI
     check_purpose: Mapped[str] = mapped_column(Text, default="", server_default="")  # what the agent is there for, for the check
     check_refusal: Mapped[str] = mapped_column(Text, default="", server_default="")  # shown on refusal; "": a sentence in the asker's language
+    # Today's deleted ones ({day, requests, messages}): they count against the daily limits like the others.
+    deleted_counts: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     webhook_url: Mapped[str] = mapped_column(String(500), default="")
     webhook_secret: Mapped[str] = mapped_column(String(64))
     key_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
@@ -426,6 +428,23 @@ class SupportRequest(Timestamps, Base):
     check_model: Mapped[str] = mapped_column(String(100), default="", server_default="")
     check_cost_usd: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
     also_refused: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, server_default="[]")  # schemas.SupportAlsoRefused
+    # Where else its texts are, to be deleted with it: {"sessions": {provider session: [runner id, the runner's id of the
+    # turn]}, "asks": [runs of the manager]}. None: from before this was kept.
+    traces: Mapped[dict[str, Any] | None] = mapped_column(JSON, default=dict)
+
+
+class SupportErasure(Base):
+    """A trace of deleted support questions still to be removed (orchestration/support.py ``_erase``): a provider
+    session's transcript on a runner that may be away, or a manager's turn that still runs. Goes when it is done."""
+
+    __tablename__ = "support_erasures"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    runner_id: Mapped[int | None] = mapped_column(ForeignKey("runners.id", ondelete="CASCADE"))  # None: the built-in one
+    provider: Mapped[str] = mapped_column(String(50), default="")
+    session_id: Mapped[str] = mapped_column(String(200), default="")
+    turn: Mapped[str] = mapped_column(String(40), default="")  # the runner's id of the session's turn: waited for if it still ends
+    manager_run_id: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class SupportMessage(Base):

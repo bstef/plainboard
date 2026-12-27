@@ -530,6 +530,11 @@ async def sweep(session: AsyncSession, before: set[tuple[int, str]]) -> None:
     await asyncio.to_thread(_sweep, before - kept, kept)
 
 
+async def remove(files: Sequence[tuple[int, str]]) -> None:
+    for agent_id, name in files:
+        await asyncio.to_thread((_root() / str(agent_id) / name).unlink, True)
+
+
 async def discard(agent_ids: Sequence[int]) -> None:
     """Everything of support agents that were deleted."""
     for agent_id in agent_ids:

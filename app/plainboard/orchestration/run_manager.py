@@ -666,6 +666,8 @@ class RunManager:
                     *self._orphan_checks,
                     *self.context.summarizing.values(),
                     *self._summary_tasks,
+                    self.support._erasing,
+                    *self.support._hooks,
                 )
                 if task is not None and not task.done()
             ]

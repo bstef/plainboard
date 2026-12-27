@@ -55,6 +55,10 @@ class Provider(ABC):
     async def complete(self, spec: CompletionSpec) -> CompletionResult:
         """Plain tool-less completion (used for summaries)."""
 
+    def delete_sessions(self, ids: list[str]) -> None:
+        """Delete the transcripts of these sessions; one that is not there is fine."""
+        raise NotImplementedError(f"{self.name} cannot delete sessions")
+
     async def models(self, credentials: Credentials) -> list[str]:
         """The model ids the account in ``credentials`` is offered, asked from the provider. Empty: it has no such list."""
         return []

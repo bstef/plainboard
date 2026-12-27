@@ -206,6 +206,7 @@ class CleanupWatcher:
             try:
                 async with self._sm() as s:
                     await support_service.purge(s, now)  # support agents' messages and requests past their retention (#256)
+                await self._runs.support.erase_soon()  # and their traces, also those a restart or a runner away left
             except Exception:
                 log.exception("Support retention failed")
 

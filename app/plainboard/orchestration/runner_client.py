@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import httpx
-from plainboard_protocol import FolderMoves, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, ProjectFiles, TidyResult, TidySpec, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CompletionResult, CompletionSpec, Credentials, DeleteSpec, JobPort, JobSpec, JobState, LeftoverResult, LeftoverSpec, JobTiming, LimitsEvent, MachineUsage, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, PullRequestCheck, PullRequestState, RepoSpec, RunEvent, RunSpec, SkillFetch, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamState, parse_event
+from plainboard_protocol import FolderMoves, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, ProjectFiles, TidyResult, TidySpec, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CompletionResult, CompletionSpec, Credentials, DeleteSpec, JobPort, JobSpec, JobState, LeftoverResult, LeftoverSpec, JobTiming, LimitsEvent, MachineUsage, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, PullRequestCheck, PullRequestState, RepoSpec, RunEvent, RunSpec, SessionsDelete, SkillFetch, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamState, parse_event
 from plainboard_protocol.builds import BuildDescription, BuildPackSpec, BuildPlace
 
 from ..services.errors import ServiceError
@@ -512,6 +512,16 @@ class RunnerClient:
     async def remove_files(self, spec: ProjectFiles) -> CheckResult:
         try:
             resp = await self._client.post("/files/remove", json=spec.model_dump(mode="json"), timeout=300)
+        except httpx.HTTPError as exc:
+            return CheckResult(ok=False, detail=unreachable(exc))
+        if resp.status_code >= 400:
+            return CheckResult(ok=False, detail=resp.text[:300])
+        return CheckResult.model_validate(resp.json())
+
+    async def delete_sessions(self, spec: SessionsDelete) -> CheckResult:
+        """``ok=False``: try again later (also an older runner, which cannot do it yet)."""
+        try:
+            resp = await self._client.post("/sessions/delete", json=spec.model_dump(mode="json"), timeout=120)
         except httpx.HTTPError as exc:
             return CheckResult(ok=False, detail=unreachable(exc))
         if resp.status_code >= 400:

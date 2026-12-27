@@ -1428,3 +1428,30 @@ def test_renamed_folders_move_in_place_all_or_none(tmp_path, monkeypatch):
     assert move(("old/dev/app", "old/dev/api"), ("old/qa/app", "old/qa/api")) == 1  # a folder that is not there is left out
     assert move(("old", "new")) == 1
     assert (tmp_path / "new" / "dev" / "api" / "work.txt").read_text() == "not committed" and not (tmp_path / "old").exists()
+
+
+async def test_a_sessions_transcript_is_deleted_wherever_it_ran_once_its_turn_has_ended(tmp_path, monkeypatch):
+    import asyncio
+
+    from plainboard_protocol import SessionsDelete
+    from plainboard_runner import main
+    from plainboard_runner.providers import claude_code
+
+    monkeypatch.setattr(claude_code, "shared_home", lambda: tmp_path)
+    gone, kept = "0f0e1b8e-3c69-4bd3-b3d2-de2cbe04cd6a", "10da8e59-4812-4244-92b0-97103b18cc0a"
+    folder = tmp_path / "projects" / "-workspaces-shop--ask"
+    (folder / gone / "tool-results").mkdir(parents=True)
+    (folder / f"{kept}.jsonl").write_text("kept")
+
+    async def turn():
+        try:
+            await asyncio.sleep(60)
+        finally:
+            (folder / f"{gone}.jsonl").write_text("written at the end")
+
+    task = asyncio.create_task(turn())
+    main._until_ended("-5", task)
+    await asyncio.sleep(0)
+    asyncio.get_running_loop().call_later(0.05, task.cancel)
+    assert (await main.delete_sessions(SessionsDelete(provider="claude_code", sessions=[gone, "../" + kept, "*"], runs=["-5"]))).ok
+    assert [p.name for p in folder.iterdir()] == [f"{kept}.jsonl"]
