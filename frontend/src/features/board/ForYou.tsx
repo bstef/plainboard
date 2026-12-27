@@ -6,7 +6,7 @@ import { useIdeaQuestions, useTasks } from "../../api/queries";
 import type { Task } from "../../api/types";
 import { useDismiss, useInView } from "../../lib/hooks";
 import { useShell } from "../layout/shell-context";
-import { ticketsForUser, useDecideBy, waitsForUser } from "./forUser";
+import { ticketsForUser, useDecideBy, waitsFor, waitsForUser } from "./forUser";
 
 /** What a ticket with only optional decisions says in a list: that, and the time limit. */
 export function OptionalNote({ task }: { task: Task }) {
@@ -47,7 +47,7 @@ export function ForYou({ variant = "plate" }: { variant?: "plate" | "side" | "ra
       <span className="text-fg-3">#{task.number}</span>
       <span className="min-w-0 flex-1">
         <span className="block truncate font-medium">{task.title}</span>
-        <span className="line-clamp-2 text-fg-2">{waitsForUser(task) ? task.user_action || t("decision.title") : <OptionalNote task={task} />}</span>
+        <span className="line-clamp-2 text-fg-2">{waitsForUser(task) ? waitsFor(task, t) : <OptionalNote task={task} />}</span>
       </span>
     </button>
   );

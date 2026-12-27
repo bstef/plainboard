@@ -285,6 +285,8 @@ export interface Task {
   waiting_job: string | null;
   /** The issue it was made from (#252). */
   issue?: TaskIssue | null;
+  /** Released for others on GitHub (#326): the current release, else the last one that was done. */
+  collab?: CollabRelease | null;
 }
 
 export interface Comment {
@@ -2079,6 +2081,58 @@ export interface IssueSettings {
   manager_manages: boolean;
   /** Messages on pull requests: one is sent only while it has a text. */
   pull_templates: Record<IssueEvent, string>;
+}
+
+export interface CollabPull {
+  issue_id: number;
+  number: string | null;
+  url: string;
+  author: string;
+  state: "open" | "closed" | "merged";
+}
+
+/** A ticket released for others as a GitHub issue (#326). */
+export interface CollabRelease {
+  id: number;
+  /** proposed: a person decides; publishing: GitHub is asked; open: free to take; taken: `taker` has it, the team
+   *  doesn't work on it; taken_over: the team finishes their pull request; started: the team does it itself. */
+  state: "proposed" | "publishing" | "open" | "taken" | "taken_over" | "started" | "done" | "rejected" | "ended";
+  task_id: number | null;
+  task_number: number | null;
+  /** Internal; `title` and `body` are the public text. */
+  task_title: string;
+  title: string;
+  body: string;
+  author: string;
+  decided_by: string;
+  note: string;
+  /** What GitHub refused, with the missing right. */
+  error: string;
+  issue_id: number | null;
+  number: string | null;
+  url: string;
+  taker: string;
+  taken_at: string | null;
+  published_at: string | null;
+  created_at: string;
+  changed_at: string;
+  pulls: CollabPull[];
+}
+
+export interface CollabPage {
+  enabled: boolean;
+  waiting: number;
+  /** What PlainBoard adds below a published text. */
+  footer: string;
+  items: CollabRelease[];
+}
+
+export interface CollabSettings {
+  enabled: boolean;
+  source_id: number | null;
+  /** approval: a person releases each issue first; manager: he publishes himself. */
+  publish: "approval" | "manager";
+  days: number;
 }
 
 /** The issue a ticket was made from. */

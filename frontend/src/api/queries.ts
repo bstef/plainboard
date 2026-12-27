@@ -40,6 +40,8 @@ import type {
   Promotion,
   PromotionPreview,
   Idea,
+  CollabPage,
+  CollabSettings,
   IssueLinks,
   IssueSource,
   IdeasData,
@@ -248,9 +250,16 @@ export const useIssueSources = (pid: number) =>
 export const useIssueLinks = (pid: number) =>
   useQuery({ queryKey: [...qk.issues(pid), "links"], queryFn: () => api.get<IssueLinks>(`/projects/${pid}/issue-links`) });
 
-/** New and open issues, for the menu's counter; `links`, `reports` and `questions`: linked projects, what was reported to them, and what was asked in either direction. */
+/** New and open issues, for the menu's counter; `links`, `reports` and `questions`: linked projects, what was reported to them, and what was asked in either direction; `collab`: releases a person has to decide. */
 export const useIssueCount = (pid: number) =>
-  useQuery({ queryKey: [...qk.issues(pid), "count"], queryFn: () => api.get<{ attention: number; pull_attention: number; new: number; open: number; total: number; links: number; reports: number; questions: number }>(`/projects/${pid}/issues/count`) });
+  useQuery({ queryKey: [...qk.issues(pid), "count"], queryFn: () => api.get<{ attention: number; pull_attention: number; new: number; open: number; total: number; links: number; reports: number; questions: number; collab?: number }>(`/projects/${pid}/issues/count`) });
+
+/** The tickets released for others on GitHub (#326): those not over yet, or all. */
+export const useCollab = (pid: number, filter: "active" | "all" = "active") =>
+  useQuery({ queryKey: [...qk.issues(pid), "collab", filter], queryFn: () => api.get<CollabPage>(`/projects/${pid}/collab?filter=${filter}`) });
+/** Viewers may not read them. */
+export const useCollabSettings = (pid: number, enabled = true) =>
+  useQuery({ queryKey: [...qk.issues(pid), "collab-settings"], queryFn: () => api.get<CollabSettings>(`/projects/${pid}/collab-settings`), enabled });
 
 /** How many signals are in the inbox, per severity: for the menu's counter. */
 export const useSignalCounts = (pid: number) =>

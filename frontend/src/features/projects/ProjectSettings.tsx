@@ -26,6 +26,7 @@ import { RepositoriesEditor, toBody, toDraft } from "./RepositoriesEditor";
 import { SkillsEditor } from "./SkillsEditor";
 import { ToolsView } from "../tools/ToolsView";
 import { IssueLinksEditor } from "../issues/IssueLinks";
+import { CollabSettingsEditor } from "../issues/CollabSettings";
 import { IssueAutomation, IssueSourcesEditor } from "../issues/IssueSettings";
 
 const days = (value: string, max: number) => Math.max(0, Math.min(max, Math.round(Number(value) || 0)));
@@ -186,6 +187,15 @@ export function ProjectSettings({ onOpenTeam, onDeleted }: { onOpenTeam: () => v
                 <p className="text-fg-3">{t("givenAccounts.description")}</p>
               </div>
               <GivenAccounts projectId={project.id} isOwner={false} />
+            </section>
+          )}
+          {canWrite && (
+            <section className="max-w-2xl space-y-3">
+              <div>
+                <h2 className="font-semibold">{t("collabSettings.label")}</h2>
+                <p className="text-fg-3">{t("collabSettings.description")}</p>
+              </div>
+              <CollabSettingsEditor projectId={project.id} isOwner={false} />
             </section>
           )}
           <section className="max-w-2xl space-y-3">
@@ -623,6 +633,7 @@ export function ProjectSettings({ onOpenTeam, onDeleted }: { onOpenTeam: () => v
     { id: "issues", label: t("issueSources.label"), description: t("issueSources.description"), content: <IssueSourcesEditor projectId={project.id} /> },
     { id: "issueLinks", label: t("issueLinks.label"), description: t("issueLinks.description"), content: <IssueLinksEditor projectId={project.id} /> },
     { id: "issueAutomation", label: t("issueAutomation.label"), description: t("issueAutomation.description"), content: <IssueAutomation projectId={project.id} /> },
+    { id: "collab", label: t("collabSettings.label"), description: t("collabSettings.description"), content: <CollabSettingsEditor projectId={project.id} isOwner /> },
     { id: "tools", label: t("tools.title"), description: t("tools.subtitle"), content: <ToolsView embedded /> },
     { id: "runner", label: t("projectRunner.title"), description: t("projectRunner.description"), content: <ProjectRunnerEditor projectId={project.id} isOwner={isOwner} /> },
     { id: "builds", label: t("projectBuilds.title"), description: t("projectBuilds.description"), content: <ProjectBuildsEditor projectId={project.id} /> },

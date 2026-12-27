@@ -1,14 +1,14 @@
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import clsx from "clsx";
-import { Globe, MessageSquare, Paperclip } from "lucide-react";
+import { Globe, Handshake, MessageSquare, Paperclip } from "lucide-react";
 import { memo, type CSSProperties, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { Priority, Task } from "../../api/types";
 import { AgentSquare } from "../../components/ui";
 import { useDuration, useWorkSeconds } from "../../lib/time";
 import { useShell } from "../layout/shell-context";
-import { useDecideBy, waitsForUser } from "./forUser";
+import { toRelease, useDecideBy, waitsForUser } from "./forUser";
 
 /** A tag on a ticket row: one outlined mark of fixed height, so tags read as a set. */
 const TAG = "inline-flex h-5 max-w-full items-center gap-1.5 rounded-sm px-1.5 ring-1 ring-inset";
@@ -38,8 +38,8 @@ export function Label({ colors, label, className, tag }: { colors: Record<string
 
 /** One ticket as a ruled row in three zones that never mix: the title (with its number); what
  * waits for the user; then the tags at the left (priority first, each label an outlined mark) and
- * the facts at the right as one group in a fixed order: comments, files, public, who works on it,
- * for how long. The facts move to a line of their own, still at the right, when the tags fill
+ * the facts at the right as one group in a fixed order: comments, files, public, released for others
+ * (and who has it), who works on it, for how long. The facts move to a line of their own, still at the right, when the tags fill
  * theirs. */
 export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: Task; overlay?: boolean; done?: boolean }) {
   const { t } = useTranslation();
@@ -60,7 +60,10 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
   const state = ticking ? null : (waits ?? (!active ? null : working.length ? t("board.queued") : t("shell.planning")));
   const timer = ticking || waits || active ? [seconds > 0 || ticking ? duration(seconds) : "", state].filter(Boolean).join(" · ") : "";
   const timerHint = [working.map((a) => a.name).join(", ") || (task.manager_active ? t("board.managerPlanning") : ""), task.waiting_job, task.landing && t(`board.landing.${task.landing}`)].filter(Boolean).join("\n");
-  const hasCounts = task.comment_count > 0 || task.attachment_count > 0 || !!task.customer_title;
+  // Released for others on GitHub: while a proposal waits, the plate says it.
+  const released = task.collab && !["proposed", "done"].includes(task.collab.state) ? task.collab : null;
+  const taker = released?.taker;
+  const hasCounts = task.comment_count > 0 || task.attachment_count > 0 || !!task.customer_title || !!released;
   const hasTags = task.priority !== "medium" || task.labels.length > 0;
 
   return (
@@ -98,6 +101,11 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
             <ForYouPlate>{t("decision.title")}</ForYouPlate>
           </p>
         )}
+        {toRelease(task) && (
+          <p className="mt-1.5">
+            <ForYouPlate>{t("collab.proposal")}</ForYouPlate>
+          </p>
+        )}
         {optional > 0 && (
           <p className="mt-1.5 text-fg-2">
             <b data-part="optional-plate" className="caps mr-1.5 inline-block rounded-sm px-1.5 font-semibold whitespace-nowrap ring-1 ring-line-2 ring-inset">{t("decision.optional")}</b>
@@ -127,6 +135,12 @@ export const TaskCard = memo(function TaskCard({ task, overlay, done }: { task: 
                 {task.customer_title && (
                   <span className="inline-flex" title={task.customer_title}>
                     <Globe className="size-3.5" />
+                  </span>
+                )}
+                {released && (
+                  <span data-part="collab-sign" className={clsx("inline-flex min-w-0 items-center gap-1", taker && "text-fg-2")} title={t(taker ? `collab.headBy.${released.state}` : `collab.head.${released.state}`, { who: taker })}>
+                    <Handshake className="size-3.5 shrink-0" />
+                    {taker && <span className="max-w-32 truncate">{taker}</span>}
                   </span>
                 )}
                 {timer && (

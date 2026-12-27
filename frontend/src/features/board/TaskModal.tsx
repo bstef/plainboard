@@ -18,6 +18,7 @@ import { useShell } from "../layout/shell-context";
 import { STATUSES } from "./Board";
 import { Decisions, isMedia, reviewAttachmentIds } from "./Decisions";
 import { FlowTicket } from "../flow/Integrations";
+import { CollabPanel } from "../issues/Collab";
 import { Label } from "./TaskCard";
 import { languageName } from "../projects/CustomerLanguages";
 
@@ -90,6 +91,8 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
     );
   }
   const data = task.data;
+  // The issue and pull requests of a release stand with it.
+  const ofRelease = [data.collab?.issue_id, ...(data.collab?.pulls ?? []).map((p) => p.issue_id)].includes(data.issue?.id);
   const images = data.attachments.filter((a) => isMedia(a) && !a.purged_at);
 
   const handToManager = async () => {
@@ -145,6 +148,11 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
         </div>
       )}
       {data.user_action && canWrite && <UserAction taskId={taskId} action={data.user_action} />}
+      {data.collab && (
+        <div className="mb-6">
+          <CollabPanel key={data.collab.id} release={data.collab} leave={onClose} />
+        </div>
+      )}
       <div className="mb-6 empty:hidden">
         <Decisions decisions={data.decisions} attachments={data.attachments} onView={setViewing} />
       </div>
@@ -192,10 +200,10 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
         <aside className="order-first space-y-4 md:order-none">
           {canHandToManager && (
             <>
-              <Button variant="primary" className="w-full" icon={<Play className="size-3.5" />} onClick={handToManager} disabled={data.manager_active}>
+              <Button variant="primary" className="w-full" icon={<Play className="size-3.5" />} onClick={handToManager} disabled={data.manager_active || data.collab?.state === "taken"}>
                 {data.manager_active ? t("ticket.withManager") : t("ticket.handToManager")}
               </Button>
-              <p className="-mt-2 text-fg-3">{t("ticket.handToManagerHint")}</p>
+              <p className="-mt-2 text-fg-3">{data.collab?.state === "taken" ? t("collab.handToManagerTaken", { who: data.collab.taker }) : t("ticket.handToManagerHint")}</p>
             </>
           )}
           <SideField label={t("ticket.status")}>
@@ -227,7 +235,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
           <SideField label={t("ticket.labels")}>
             <LabelsEditor value={data.labels} onSave={(labels) => patch({ labels })} canWrite={canWrite} />
           </SideField>
-          {data.issue && (
+          {data.issue && !ofRelease && (
             <SideField label={t("ticket.issue")}>
               <div data-part="ticket-issue" className="flex items-start gap-1">
                 <button

@@ -21,7 +21,7 @@ import {
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
-import { qk, useIssueCount, useIssueLinks, useIssueSources } from "../../api/queries";
+import { qk, useCollab, useIssueCount, useIssueLinks, useIssueSources } from "../../api/queries";
 import type { Attachment, Issue, IssueDetail, IssueFilter, IssuePage, IssuePull, Task } from "../../api/types";
 import { AttachmentLink } from "../../components/AttachmentLink";
 import { Markdown } from "../../components/Markdown";
@@ -29,6 +29,7 @@ import { Badge, Button, ChatPanelToggle, EmptyState, ErrorText, Field, Input, Se
 import { useDraft } from "../../lib/drafts";
 import { formatBytes, formatDateTime, timeAgo } from "../../lib/format";
 import { useShell } from "../layout/shell-context";
+import { CollabList } from "./CollabList";
 import { IssueLayout } from "./IssueLayout";
 import { IssueQuestions } from "./IssueQuestions";
 import { IssueReports } from "./IssueReports";
@@ -36,13 +37,13 @@ import { IssueReports } from "./IssueReports";
 const PAGE = 50;
 const FILTERS: IssueFilter[] = ["attention", "new", "open", "linked", "closed", "all"];
 
-type Tab = Issue["kind"] | "report" | "question";
+type Tab = Issue["kind"] | "report" | "question" | "collab";
 
 /** The issues of every connected source (#252): GitHub repositories and own systems that send them by API.
  *  Nothing becomes a ticket by itself; here the user (or the manager) makes one, and the two stay linked.
  *  Pull requests of the GitHub sources that detect them (#258) have their own tab: only the user takes one over.
  *  A linked project's reports (#293) are issues like the others; what this one reported has its own tab,
- *  and so have the questions of the managers (#294). */
+ *  and so have the questions of the managers (#294) and the tickets released for others on GitHub (#326). */
 export function IssuesView({ focus }: { focus?: { id: number; n: number } }) {
   const { t } = useTranslation();
   const { project, isOwner, openProjectSettings } = useShell();
@@ -51,6 +52,7 @@ export function IssuesView({ focus }: { focus?: { id: number; n: number } }) {
   const menu = useIssueCount(project.id).data;
   const pendingPulls = menu?.pull_attention ?? 0;
   const pendingIssues = (menu?.attention ?? 0) - pendingPulls;
+  const releases = useCollab(project.id, "all").data;
   const [kind, setKind] = useState<Tab>("issue");
   const [filter, setFilter] = useState<IssueFilter>(focus ? "all" : "open");
   const [sourceId, setSourceId] = useState("");
@@ -61,7 +63,7 @@ export function IssuesView({ focus }: { focus?: { id: number; n: number } }) {
 
   useEffect(() => {
     if (!focus) return;
-    setKind((k) => (k === "report" || k === "question" ? "issue" : k));
+    setKind((k) => (k === "pull" ? k : "issue"));
     setSelected(focus.id);
     setDetail(true);
   }, [focus]);
@@ -82,6 +84,7 @@ export function IssuesView({ focus }: { focus?: { id: number; n: number } }) {
   const pulls = kind === "pull";
   const hasPulls = pulls || !!sources.data?.some((s) => s.pulls);
   const hasReports = kind === "report" || (!!menu && menu.links + menu.reports > 0);
+  const hasReleases = kind === "collab" || (!!releases && (releases.enabled || releases.items.length > 0));
   const hasQuestions = kind === "question" || (!!menu && menu.links + menu.questions > 0);
 
   // Showing one marks it as seen, so under "New" none is opened by itself: it would drop out of the list at once.
@@ -101,7 +104,7 @@ export function IssuesView({ focus }: { focus?: { id: number; n: number } }) {
     </Button>
   );
 
-  if (sources.data?.length === 0 && menu && menu.total + menu.links + menu.reports + menu.questions === 0) {
+  if (sources.data?.length === 0 && menu && menu.total + menu.links + menu.reports + menu.questions === 0 && !hasReleases) {
     return (
       <div className="relative flex h-full flex-col">
         <div className="absolute top-2.5 right-4 z-10 flex items-center">
@@ -115,7 +118,7 @@ export function IssuesView({ focus }: { focus?: { id: number; n: number } }) {
     );
   }
 
-  const tabs = (hasPulls || hasReports || hasQuestions) && (
+  const tabs = (hasPulls || hasReports || hasQuestions || hasReleases) && (
     <div className="scroll-thin -mx-2.5 overflow-x-auto px-2.5">
       <Segmented<Tab>
         aria-label={t("issues.kind")}
@@ -129,6 +132,7 @@ export function IssuesView({ focus }: { focus?: { id: number; n: number } }) {
         options={[
           { value: "issue", label: t("issues.kindIssues") + (pendingIssues ? ` · ${pendingIssues}` : "") },
           ...(hasPulls ? [{ value: "pull" as const, label: t("issues.kindPulls") + (pendingPulls ? ` · ${pendingPulls}` : "") }] : []),
+          ...(hasReleases ? [{ value: "collab" as const, label: t("collab.tab") + (menu?.collab ? ` · ${menu.collab}` : "") }] : []),
           ...(hasReports ? [{ value: "report" as const, label: t("issueReports.title") }] : []),
           ...(hasQuestions ? [{ value: "question" as const, label: t("issueQuestions.title") }] : []),
         ]}
@@ -136,6 +140,7 @@ export function IssuesView({ focus }: { focus?: { id: number; n: number } }) {
     </div>
   );
   if (kind === "report") return <IssueReports tabs={tabs} />;
+  if (kind === "collab") return <CollabList tabs={tabs} />;
   if (kind === "question") return <IssueQuestions tabs={tabs} />;
 
   return (
@@ -361,6 +366,8 @@ function IssuePane({ id, onRemoved }: { id: number; onRemoved: () => void }) {
       </div>
     );
   }
+  // The mark PlainBoard finds a released ticket's issue by (#326), invisible on GitHub.
+  const body = i.body.replace(/<!-- plainboard:\w+ -->/g, "").trim();
   return (
     <article data-part="issue" className="mx-auto max-w-3xl space-y-4 px-4 py-4 md:px-6">
       <header className="space-y-2 pr-10">
@@ -492,7 +499,7 @@ function IssuePane({ id, onRemoved }: { id: number; onRemoved: () => void }) {
         />
       )}
       <ErrorText error={error} />
-      {i.body.trim() ? <Markdown foreign={i.source_kind === "project"}>{i.body}</Markdown> : <p className="text-fg-3">{t("issues.noText")}</p>}
+      {body ? <Markdown foreign={i.source_kind === "project"}>{body}</Markdown> : <p className="text-fg-3">{t("issues.noText")}</p>}
       <Files files={i.attachments} />
       <section>
         <h3 className="caps border-b-2 border-fg pb-1">{t("issues.comments", { count: i.comments.length })}</h3>

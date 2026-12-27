@@ -1305,6 +1305,129 @@
     },
     "manager_managesHint": "Allow replies, assignment, closing issues and editing templates. The manager can link issues to tickets independently."
   },
+  "collabSettings": {
+    "label": "Collaborate",
+    "description": "The manager can release tickets the team has not started as GitHub issues, so that others can take them over. Off by default.",
+    "enabled": "Release tickets for others on GitHub",
+    "enabledHint": "The manager writes a public text of its own for each. The ticket itself is never sent.",
+    "noSource": "This needs a GitHub repository under Issue sources first.",
+    "on": "On",
+    "off": "Off",
+    "noneChosen": "None chosen",
+    "choose": "Choose a source",
+    "source": "GitHub source",
+    "sourceHint": "The issues are made in this repository.",
+    "sourceOff": "This source is switched off under Issue sources, so nothing is published.",
+    "publish": "Who publishes",
+    "publishAs": {
+      "approval": "I release each issue first",
+      "manager": "The manager itself"
+    },
+    "publishHint": {
+      "approval": "Each proposal waits for a member of the project, on its ticket and in Issues.",
+      "manager": "Issues are public at once, without anyone reading them first."
+    },
+    "days": "Days without a sign of life",
+    "daysHint": "After that many days without a comment or work on the pull request, the ticket is free again.",
+    "know": "Good to know",
+    "knows": {
+      "pulls": "This also turns on reading pull requests for the source: that is how the results come back.",
+      "token": "The source's token needs write access to issues and push rights to the repository.",
+      "check": "Texts are checked for private details such as secrets, addresses and internal ticket numbers. Names of people, customers or other projects are not recognised.",
+      "answers": "The manager may answer in pull requests that belong to a released ticket, and in no others."
+    }
+  },
+  "collab": {
+    "tab": "Released",
+    "proposal": "Release for others?",
+    "manager": "The manager",
+    "hint": "Tickets released as GitHub issues, so that others can take them over. The manager proposes them.",
+    "proposalHint": "{{author}} proposes to release this ticket as a GitHub issue, so that somebody outside can take it over. Until somebody has it, the team can still start on it.",
+    "publicAt": "This will be public on GitHub, in {{repo}}. Everyone can read it.",
+    "public": "This will be public on GitHub. Everyone can read it.",
+    "publicTitle": "Public title",
+    "publicText": "Public text (Markdown)",
+    "footer": "PlainBoard adds this below a line",
+    "readIt": "Nothing else of the ticket is sent. PlainBoard looks for secrets and addresses, but does not recognise names of people, customers or other projects: read it before you publish.",
+    "off": "Collaborate is off for this project or its GitHub source is, so nothing can be published.",
+    "publish": "Publish on GitHub",
+    "reject": "Reject",
+    "reason": "Why not (optional)",
+    "reasonHint": "The manager reads this.",
+    "notPublished": "Not published: {{error}}",
+    "githubError": "GitHub refused something: {{error}}",
+    "failed": "GitHub error",
+    "state": {
+      "proposed": "Waits for you",
+      "publishing": "Being published",
+      "open": "Free to take",
+      "taken": "Taken",
+      "taken_over": "Team finishes it",
+      "started": "With the team",
+      "done": "Done",
+      "rejected": "Rejected",
+      "ended": "Ended"
+    },
+    "head": {
+      "publishing": "Being published on GitHub",
+      "open": "Free to take on GitHub",
+      "taken": "Taken on GitHub",
+      "taken_over": "The team finishes a pull request",
+      "started": "Released, but the team does it itself",
+      "done": "Done as a GitHub issue",
+      "rejected": "Not released",
+      "ended": "The release is over"
+    },
+    "headBy": {
+      "taken": "Taken by {{who}} on GitHub",
+      "taken_over": "The team finishes the pull request of {{who}}",
+      "done": "Done with {{who}} on GitHub"
+    },
+    "about": {
+      "publishing": "GitHub has not confirmed it yet. PlainBoard looks whether the issue was made and else offers it for publishing again.",
+      "open": "Nobody has it yet. Whoever comments /take on the issue first gets it. If the team starts first, the issue says so.",
+      "taken": "The team does not work on this ticket until a pull request is taken over or the ticket is free again.",
+      "taken_over": "The pull request was taken over, so the ticket is with the team again.",
+      "started": "The issue stays open on GitHub and says that it is no longer free to take.",
+      "done": "The ticket is done.",
+      "rejected": "Nothing was published.",
+      "ended": "The ticket is the team's again."
+    },
+    "since": "Since {{when}}",
+    "note": "Reason: {{note}}",
+    "issue": "Issue #{{number}}",
+    "pull": "Pull request #{{number}} by {{author}}",
+    "pullState": {
+      "open": "open",
+      "closed": "closed",
+      "merged": "merged"
+    },
+    "onGithub": "GitHub",
+    "action": {
+      "free": "Make free again",
+      "take-back": "Take back to the team",
+      "end": "End release"
+    },
+    "confirm": {
+      "free": "Make this ticket free again? The issue says that anyone can take it, and whoever has it now loses it.",
+      "take-back": "Take this ticket back to the team? The issue stays open and says that it is no longer free to take.",
+      "end": "End the release? The issue is closed on GitHub as not planned, and the ticket is the team's again."
+    },
+    "handToManagerTaken": "{{who}} has this ticket on GitHub. Take it back to the team first.",
+    "filter": {
+      "active": "Active",
+      "past": "Past"
+    },
+    "empty": {
+      "active": "No released tickets. The manager proposes tickets that others could take over.",
+      "past": "No past releases."
+    },
+    "proposed": "Proposed",
+    "published": "Published",
+    "decidedBy": "Decided by",
+    "publicPart": "Public text",
+    "proposedPart": "Proposed text"
+  },
   "signals": {
     "title": "Inbox",
     "hint": "Scripts and services report here: errors, test results, deviations. The manager makes tickets of them or closes them; either way they leave the inbox.",
