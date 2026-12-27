@@ -88,6 +88,7 @@ from ..services import pause as pause_service
 from ..services import permissions
 from ..services import projects as project_service
 from ..services import repositories as repo_service
+from ..services import run_phase
 from ..services import runners as runner_service
 from ..services import secrets as secret_service
 from ..services import timing as timing_service
@@ -1871,6 +1872,8 @@ class RunManager:
                     # message sent in that moment waits for it instead of failing.
                     if attempt == RUNNER_TRIES - 1:
                         raise
+                    if run_phase.waits_for_runner(run_id):
+                        self._publish_phase(ctx)
                     await asyncio.sleep(RUNNER_RETRY_SECONDS)
             for _ in range(SWITCH_TRIES):
                 if (switched := await self._switch_account(spec, ctx, outcome)) is None:
@@ -1902,6 +1905,7 @@ class RunManager:
                 self._tokens.pop(ctx.token, None)
                 if own_login:
                     self._take_sign_ins_soon(ctx.project_id)
+            run_phase.end(run_id)
             self._running.pop(run_id, None)
             self._unlimited.discard(run_id)
             self._cancel_requested.discard(run_id)
@@ -2231,6 +2235,7 @@ class RunManager:
                 mcp_servers=await mcp_service.specs_for_agent(s, agent),
                 skills=await skill_service.specs_for_agent(s, agent),
                 env={"PLAINBOARD_AGENT": str(agent.id), **self.builds.agents.environment(project, agent, f"run:{run.id}")},  # what the turn leaves running is found by it (_leftovers)
+                phases=True,
             )
             return spec, ctx
 
@@ -2275,6 +2280,8 @@ class RunManager:
 
             base = {"agent_id": ctx.agent_id, "conversation_id": conv.id, "run_id": ctx.run_id}
             async for event in self._events(spec, outcome, ctx.project_id):
+                if run_phase.see(ctx.run_id, event):
+                    self._publish_phase(ctx)
                 if event.type == "text_delta":
                     bus.publish(ctx.project_id, "message.delta", {**base, "text": ctx.redact(event.text)})
                 elif event.type == "session":
@@ -2341,6 +2348,10 @@ class RunManager:
             for text in dict.fromkeys(named.values()):
                 await mention(text, {name for name, last in named.items() if last == text})
         return outcome
+
+    @staticmethod
+    def _publish_phase(ctx: RunContext) -> None:
+        bus.publish(ctx.project_id, "run.phase", {"id": ctx.run_id, "agent_id": ctx.agent_id, "phase": run_phase.of(ctx.run_id)})
 
     async def _switch_account(self, spec: RunSpec, ctx: RunContext, outcome: Outcome) -> RunSpec | None:
         """A turn that failed because the account's plan limit is used up (a 5-hour limit, say): the

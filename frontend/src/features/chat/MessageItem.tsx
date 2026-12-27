@@ -13,6 +13,7 @@ import { Markdown, TicketText } from "../../components/Markdown";
 import { chatTime, formatDateTime, formatTokens } from "../../lib/format";
 import { CodeLine, useShowCode } from "./ToolCode";
 import { useShell } from "../layout/shell-context";
+import { toolLabel } from "./runPhase";
 import { HandOverMessage, handOverOf } from "./HandOverMessage";
 
 /** Every entry of the chat is a ruled row with the same inset. */
@@ -310,10 +311,6 @@ function UserText({ text }: { text: string }) {
       )}
     </div>
   );
-}
-
-function toolLabel(name: string): string {
-  return name.replace(/^mcp__plainboard__/, "").replace(/^mcp__([^_]+)__/, "$1 · ");
 }
 
 /** A tool step: the code line where the step carries code and the user wants it, else the plain line. */

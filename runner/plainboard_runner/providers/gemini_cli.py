@@ -53,6 +53,7 @@ from plainboard_protocol import (
     LimitWindow,
     McpServerSpec,
     ModelInfo,
+    PhaseEvent,
     ProviderAccount,
     ProviderInfo,
     ResultEvent,
@@ -305,6 +306,7 @@ class EventMapper:
         kind = event.get("type")
         if kind == "init":
             self.session_id = event.get("session_id") or self.session_id
+            return [PhaseEvent(phase="model")]  # it is up and sends the prompt; its retries it does not report
         elif kind == "message" and event.get("role") == "assistant":
             text = str(event.get("content") or "")
             if event.get("delta"):
@@ -567,6 +569,7 @@ async def read_quota(gemini_dir: Path) -> Quota | None:
 
 class GeminiCliProvider(Provider):
     name = NAME
+    reads_between_steps = False  # only when it has answered the prompt it is on
     limits_complete = True  # the quota answer holds every model's
 
     def __init__(self) -> None:
@@ -640,6 +643,9 @@ class GeminiCliProvider(Provider):
                     self._keep(home, folder)
             if folder is not None and (limits := await self._limits_after(spec.credentials, folder)):
                 yield limits
+
+    def answers_from(self, spec: RunSpec) -> str:
+        return "" if os.environ.get("GOOGLE_GEMINI_BASE_URL") or spec.credentials.secrets.get("GOOGLE_GEMINI_BASE_URL") else "Google"
 
     async def _turn(self, spec: RunSpec, home: Path, cwd: Path, servers: list[str]) -> AsyncIterator[RunEvent]:
         env = self._env(spec.credentials, spec.env)

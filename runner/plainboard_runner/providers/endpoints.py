@@ -84,6 +84,9 @@ class EndpointProvider(ClaudeCodeProvider):
         self.endpoint = endpoint
         self.name = endpoint.name
 
+    def answers_from(self, spec: RunSpec) -> str:
+        return self.endpoint.label if self.endpoint.url and self.endpoint.key and not spec.credentials.endpoint_url.strip() else ""
+
     async def catalog(self) -> ProviderInfo:
         return self.info()  # its accounts name the models, not Claude Code's own list
 

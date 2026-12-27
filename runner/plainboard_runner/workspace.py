@@ -8,8 +8,15 @@ import contextlib
 import hashlib
 import logging
 import os
+import signal
 import shutil
+import tempfile
+import time
+import uuid
+from collections import defaultdict
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from plainboard_protocol import SCRATCH, Credentials, FolderMove, RepoSpec, WorkspaceSpec
@@ -24,7 +31,19 @@ SETUP_TIMEOUT_SECONDS = 1800
 # Scripts that succeeded since this container started. In memory on purpose: system packages are
 # gone after a rebuild, so every script has to run again.
 _setup_done: set[str] = set()
-_setup_lock = asyncio.Lock()  # parallel runs wait for the install instead of repeating it
+_setup_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)  # by script: turns with the same one wait for the install instead of repeating it
+_setup_running: set[str] = set()
+_setup_starts = 0  # scripts started so far: whether one ran beside another
+_setup_killed = False  # a script was stopped half way: dpkg may have to finish first
+SETUP_MARK = "PLAINBOARD_SETUP"  # in a script's environment: what belongs to it is found by it
+SETUP_END_SECONDS = 2.0  # a stopped script's processes get this long to end by themselves
+REPAIR_SECONDS = 120
+
+Say = Callable[[str, str], Awaitable[None]]  # a phase of the turn (``PhaseEvent``) and its detail
+
+
+async def _say_nothing(_phase: str, _detail: str) -> None:
+    pass
 
 
 class WorkspaceError(RuntimeError):
@@ -185,8 +204,9 @@ def tool_env(creds: Credentials) -> dict[str, str]:
 
 
 def _kill(proc: asyncio.subprocess.Process) -> None:
-    with contextlib.suppress(ProcessLookupError):  # it ended just now
-        proc.kill()
+    """With what it started (git's helpers): each command leads a process group of its own."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):  # it ended just now
+        os.killpg(proc.pid, signal.SIGKILL)
 
 
 def _kill_started(starting: asyncio.Future[asyncio.subprocess.Process]) -> None:
@@ -194,22 +214,27 @@ def _kill_started(starting: asyncio.Future[asyncio.subprocess.Process]) -> None:
         _kill(starting.result())
 
 
-async def run_cmd(args: list[str], cwd: Path | None, env: dict[str, str], timeout: float = 600) -> str:
+async def _start(args: list[str], cwd: Path | None, env: dict[str, str], **options: Any) -> asyncio.subprocess.Process:
     # asyncio waits forever when it is cancelled while it starts a process: the start is always let finish.
     starting = asyncio.ensure_future(
         asyncio.create_subprocess_exec(
             *args,
             cwd=str(cwd) if cwd else None,
             env={**os.environ, **env},
-            stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+            **options,
         )
     )
     try:
-        proc = await asyncio.shield(starting)
+        return await asyncio.shield(starting)
     except asyncio.CancelledError:
         starting.add_done_callback(_kill_started)
         raise
+
+
+async def run_cmd(args: list[str], cwd: Path | None, env: dict[str, str], timeout: float = 600) -> str:
+    proc = await _start(args, cwd, env, stdout=asyncio.subprocess.PIPE)
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except (TimeoutError, asyncio.CancelledError) as exc:
@@ -264,27 +289,100 @@ async def _update_clone(repo: RepoSpec, target: Path, env: dict[str, str], *, sh
     return None
 
 
-async def _run_setup(script: str, cwd: Path, env: dict[str, str]) -> str | None:
-    """Run the project's setup script once per container and version. Returns a problem, if any."""
+async def _run_setup(script: str, cwd: Path, env: dict[str, str], say: Say = _say_nothing) -> str | None:
+    """Run the project's setup script once per container and version. Returns a problem, if any. Different scripts run
+    beside each other; what they share is kept apart by apt_queue.py, and one that failed beside another runs once more."""
     key = hashlib.sha256(script.encode()).hexdigest()
-    async with _setup_lock:
+    if key in _setup_done:
+        return None
+    lock = _setup_locks[key]
+    if lock.locked():
+        await say("setup_wait", "")
+    async with lock:
         if key in _setup_done:
             return None
-        log.info("Running setup script %s", key[:12])
+        await say("setup", "")
+        _setup_running.add(key)
         try:
-            await run_cmd(["bash", "-e", "-c", script], cwd=cwd, env=env, timeout=SETUP_TIMEOUT_SECONDS)
-        except WorkspaceError as exc:
-            return f"The project's setup script failed, so tools may be missing: {str(exc)[-600:]}"
+            for again in (True, False):
+                beside, before = len(_setup_running) > 1, _setup_starts
+                log.info("Running setup script %s", key[:12])
+                try:
+                    await _run_script(script, cwd, env)
+                    break
+                except WorkspaceError as exc:
+                    if exc.code is not None and again and (beside or _setup_starts > before + 1):
+                        log.info("Setup script %s failed beside another one, once more: %s", key[:12], str(exc)[-300:])
+                        continue
+                    return f"The project's setup script failed, so tools may be missing: {str(exc)[-600:]}"
+        finally:
+            _setup_running.discard(key)
         _setup_done.add(key)
     return None
 
 
-async def prepare_workspace(spec: WorkspaceSpec, creds: Credentials) -> tuple[Path, list[str]]:
+async def _run_script(script: str, cwd: Path, env: dict[str, str]) -> None:
+    """The script is over when its shell ends: what it leaves in the background (a server) goes on. Stopped or out of
+    time, nothing of it stays."""
+    global _setup_starts, _setup_killed
+    _setup_starts += 1
+    if _setup_killed:
+        _setup_killed = False
+        try:  # a dpkg that was cut off refuses every install until this
+            await run_cmd(["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "dpkg", "--configure", "-a"], cwd=None, env={}, timeout=REPAIR_SECONDS)
+        except (WorkspaceError, OSError) as exc:
+            log.info("dpkg had nothing to finish or could not: %s", exc)
+    mark = uuid.uuid4().hex
+    with tempfile.TemporaryFile() as out:
+        proc = await _start(["bash", "-e", "-c", script], cwd, {**env, SETUP_MARK: mark}, stdin=asyncio.subprocess.DEVNULL, stdout=out)
+        try:
+            code = await asyncio.wait_for(proc.wait(), SETUP_TIMEOUT_SECONDS)
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            _setup_killed = True
+            ending = asyncio.create_task(asyncio.to_thread(_end_script, proc.pid, mark))
+            while not ending.done():  # also when the turn is cancelled a second time: the next one with this script waits for it
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait([ending])
+            if isinstance(exc, TimeoutError):
+                raise WorkspaceError(f"It was stopped after {SETUP_TIMEOUT_SECONDS // 60} minutes") from None
+            raise
+        if code:
+            out.seek(max(0, out.seek(0, os.SEEK_END) - 4000))
+            error = WorkspaceError(f"exit code {code}: {out.read().decode(errors='replace').strip()[-1000:]}")
+            error.code = code
+            raise error
+
+
+def _end_script(root: int, mark: str) -> None:
+    """End every process of a setup script: its session, what descends from it (sudo starts sessions of its own) and what
+    carries its mark (detached). First asked, then killed."""
+    from . import leftovers  # it imports jobs, which imports this
+
+    known = {root}
+    deadline = time.monotonic() + SETUP_END_SECONDS
+    asked: set[int] = set()
+    for _ in range(100):
+        procs = leftovers._processes()
+        while more := {p.pid for p in procs if p.pid not in known and (p.ppid in known or p.session == root or (p.env or {}).get(SETUP_MARK) == mark)}:
+            known |= more
+        left = [p for p in procs if p.pid in known]
+        if not left:
+            return
+        if time.monotonic() >= deadline:
+            leftovers._signal(left, signal.SIGKILL)
+        elif new := [p for p in left if p.pid not in asked]:
+            asked |= {p.pid for p in new}
+            leftovers._signal(new, signal.SIGTERM)
+        time.sleep(0.1)
+    log.warning("Processes of a stopped setup script do not end: %s", [p.pid for p in left])
+
+
+async def prepare_workspace(spec: WorkspaceSpec, creds: Credentials, say: Say = _say_nothing) -> tuple[Path, list[str]]:
     """Create the agent's working directory, clone missing repositories into sub folders, update
     existing clones and run the project's setup script.
 
     Returns the workspace path and human-readable problems (a failing step must not block the agent;
-    it is told about it instead).
+    it is told about it instead). ``say``: told each step as it begins.
     """
     path = resolve_workspace(spec)
     path.mkdir(parents=True, exist_ok=True)
@@ -297,16 +395,21 @@ async def prepare_workspace(spec: WorkspaceSpec, creds: Credentials) -> tuple[Pa
             problems.append(f"Repository name '{repo.name}' is not a valid folder name")
             continue
         if target.exists() and any(target.iterdir()):
+            await say("fetch", repo.name)
             if problem := await _update_clone(repo, target, git_env(creds), shared=spec.shared, creds=creds):
                 problems.append(problem)
             continue
         args = ["git", *config_args(repo, creds), "clone"] + (["--branch", repo.branch] if repo.branch else []) + [repo.url, str(target)]
         log.info("Cloning %s into %s", repo.url, target)
+        await say("clone", repo.name)
         try:
             await run_cmd(args, cwd=None, env=git_env(creds))
             await _sync_auth(target, repo, git_env(creds), creds)
         except WorkspaceError as exc:
             problems.append(f"Could not clone '{repo.name}' ({repo.url}): {_no_secrets(str(exc), repo, creds)[-300:]}")
-    if spec.setup_script.strip() and (problem := await _run_setup(spec.setup_script, path, tool_env(creds))):
+        except asyncio.CancelledError:  # stopped half way: the next turn would take what is there for a clone
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+    if spec.setup_script.strip() and (problem := await _run_setup(spec.setup_script, path, tool_env(creds), say)):
         problems.append(problem)
     return path, problems

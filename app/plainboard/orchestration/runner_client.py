@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import httpx
-from plainboard_protocol import FolderMoves, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, ProjectFiles, TidyResult, TidySpec, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CompletionResult, CompletionSpec, Credentials, DeleteSpec, JobPort, JobSpec, JobState, LeftoverResult, LeftoverSpec, JobTiming, LimitsEvent, MachineUsage, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, PullRequestCheck, PullRequestState, RepoSpec, RunEvent, RunSpec, SessionsDelete, SkillFetch, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamState, parse_event
+from plainboard_protocol import FolderMoves, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, ProjectFiles, TidyResult, TidySpec, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CompletionResult, CompletionSpec, Credentials, DeleteSpec, JobPort, JobSpec, JobState, LeftoverResult, LeftoverSpec, JobTiming, LimitsEvent, MachineUsage, PhaseEvent, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, PullRequestCheck, PullRequestState, RepoSpec, RunEvent, RunSpec, SessionsDelete, SkillFetch, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamState, parse_event
 from plainboard_protocol.builds import BuildDescription, BuildPackSpec, BuildPlace
 
 from ..services.errors import ServiceError
@@ -102,6 +102,8 @@ class RunnerClient:
                     if resp.status_code >= 400:
                         text = (await resp.aread()).decode(errors="replace")
                         raise RunnerError(f"Runner rejected run ({resp.status_code}): {text[:500]}")
+                    if resume_until is not None and spec.phases:
+                        yield PhaseEvent(phase="line_back")
                     resume_until = None
                     async for line in resp.aiter_lines():
                         if line.strip():
@@ -120,6 +122,8 @@ class RunnerClient:
             # An external runner keeps the turn running through a broken line and has its events since:
             # the stream goes on from the last line read here, once the runner is connected again.
             now = time.monotonic()
+            if resume_until is None and spec.phases:
+                yield PhaseEvent(phase="line_lost")
             resume_until = resume_until or now + RESUME_SECONDS
             if now >= resume_until:
                 raise RunnerStreamBroken(unreachable(error), events, lost=True) from error

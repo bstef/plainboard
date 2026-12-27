@@ -42,6 +42,7 @@ from plainboard_protocol import (
     LimitWindow,
     McpServerSpec,
     ModelInfo,
+    PhaseEvent,
     ProviderAccount,
     ProviderInfo,
     ResultEvent,
@@ -403,6 +404,7 @@ class EventMapper:
         self.total: dict[str, int] = {}
         self.error: str | None = None
         self.open_tools: set[str] = set()
+        self.retrying = False
 
     def usage(self) -> dict[str, int]:
         """Tokens used by this run: the thread's total now minus its total before the run."""
@@ -418,6 +420,9 @@ class EventMapper:
         if params.get("threadId") not in (None, self.thread_id):
             return []  # a sub-agent's thread: keep it out of the transcript
         events: list[RunEvent] = []
+        if self.retrying and method.startswith("item/"):  # the model answers again
+            self.retrying = False
+            events.append(PhaseEvent(phase="model"))
         if method == "item/agentMessage/delta":
             if params.get("delta"):
                 events.append(TextDeltaEvent(text=params["delta"]))
@@ -480,7 +485,10 @@ class EventMapper:
             if snapshot.get("limitId") in (None, "codex") and (windows := limit_windows(snapshot)):
                 events.append(LimitsEvent(windows=windows, complete=True))
         elif method == "error":
-            if not params.get("willRetry"):
+            if params.get("willRetry"):
+                self.retrying = True
+                events.append(PhaseEvent(phase="retry"))
+            else:
                 self.error = (params.get("error") or {}).get("message") or "Codex error"
         return events
 
@@ -547,6 +555,7 @@ class TurnRunner:
             if self.spec.effort:
                 params["effort"] = self.spec.effort
             self.turn_id = (await self.server.request("turn/start", params))["turn"]["id"]
+            yield PhaseEvent(phase="model")
             status, error = "failed", None
             while True:
                 try:
@@ -714,6 +723,9 @@ class CodexProvider(Provider):
         async with self._home(spec.credentials) as home:
             async for event in self._run(spec, bridge, home):
                 yield event
+
+    def answers_from(self, spec: RunSpec) -> str:
+        return "" if os.environ.get("OPENAI_BASE_URL") or spec.credentials.secrets.get("OPENAI_BASE_URL") else "OpenAI"
 
     async def _run(self, spec: RunSpec, bridge: ToolBridge, home: Path) -> AsyncIterator[RunEvent]:
         bridge_file = BRIDGE_DIR / f"{uuid.uuid4().hex}.json"

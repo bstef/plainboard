@@ -52,6 +52,7 @@ from plainboard_protocol import (
     LimitsEvent,
     LimitWindow,
     McpServerSpec,
+    PhaseEvent,
     ModelInfo,
     ProviderInfo,
     ResultEvent,
@@ -741,12 +742,16 @@ class EventMapper:
         self.context_tokens = 0
         self.last_text: str | None = None
         self.rejected = False  # Claude reported a used-up limit in this turn
+        self.waits = False  # for something other than the model's answer: said so (PhaseEvent) until its next answer begins
 
     def map(self, message: Any) -> list[RunEvent]:
         events: list[RunEvent] = []
         if isinstance(message, StreamEvent):
             event = message.event or {}
             delta = event.get("delta") or {}
+            if self.waits and event.get("type") == "message_start" and not message.parent_tool_use_id:
+                self.waits = False
+                events.append(PhaseEvent(phase="model"))
             if event.get("type") == "content_block_delta" and delta.get("type") == "text_delta":
                 events.append(TextDeltaEvent(text=delta.get("text", "")))
         elif isinstance(message, RateLimitEvent):
@@ -759,6 +764,12 @@ class EventMapper:
             elif message.subtype == "compact_boundary":
                 metadata = message.data.get("compact_metadata") or {}
                 events.append(CompactionEvent(tokens_before=int(metadata.get("pre_tokens") or 0)))
+            elif message.subtype == "api_retry":  # the request failed, Claude Code sends it again after a pause
+                self.waits = True
+                events.append(PhaseEvent(phase="retry"))
+            elif message.subtype == "status" and message.data.get("status") == "compacting":
+                self.waits = True
+                events.append(PhaseEvent(phase="compact"))
         elif isinstance(message, AssistantMessage):
             if message.parent_tool_use_id:  # sub-agent chatter: keep out of the transcript
                 return events
@@ -914,6 +925,10 @@ class ClaudeCodeProvider(Provider):
         """Claude Code's list (that of the Claude Code new runs use, claude_cli)."""
         return cli_models(await server_models(claude_cli.binary()))
 
+    def answers_from(self, spec: RunSpec) -> str:
+        elsewhere = ("ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+        return "" if any(os.environ.get(name) or spec.credentials.secrets.get(name) for name in elsewhere) else "Anthropic"
+
     def auth_env(self, creds: Credentials, model: str = "", home: Path | None = None) -> dict[str, str]:
         """What tells Claude Code where the model is and how to sign in. ``model``: what the request
         runs on, for a provider that has to name it more than once (providers/endpoints.py). ``home``:
@@ -1014,6 +1029,7 @@ class ClaudeCodeProvider(Provider):
                 watchers = [asyncio.create_task(watch.watch()), asyncio.create_task(background.watch(client))]
                 try:
                     await client.query(spec.prompt)
+                    yield PhaseEvent(phase="model")
                     while True:
                         ended = False
                         async for message in client.receive_response():
@@ -1031,8 +1047,12 @@ class ClaudeCodeProvider(Provider):
                             break  # the session is gone
                         if watch.interrupted:
                             await client.query(watch.resume_prompt())
+                            yield PhaseEvent(phase="model")
                         elif not background.waiting:
                             break
+                        else:
+                            mapper.waits = True
+                            yield PhaseEvent(phase="helpers")
                 finally:
                     for watcher in watchers:
                         watcher.cancel()
