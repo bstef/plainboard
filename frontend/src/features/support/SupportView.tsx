@@ -221,7 +221,7 @@ function SupportAgentPage({
       description: t("support.section.accessHint"),
       content: <AccessForm agent={agent} path={path} freshKey={freshKey} onKey={onKey} onSave={patch} />,
     },
-    { id: "requests", label: t("support.section.requests"), description: t("support.section.requestsHint"), content: <Requests agent={agent} /> },
+    { id: "requests", label: t("support.section.requests"), description: t("support.section.requestsHint"), content: <Requests agent={agent} path={path} /> },
   ];
 
   return (
@@ -558,55 +558,156 @@ const MARK: Record<SupportRequest["status"], string> = {
   cancelled: "",
 };
 
-function Requests({ agent }: { agent: SupportAgent }) {
+/** One entry of the list, deleted as a whole: a conversation with its questions, or a single question outside one. */
+interface Talk {
+  key: string;
+  conversation: string;
+  requests: SupportRequest[];
+}
+
+function talksOf(requests: SupportRequest[]): Talk[] {
+  const talks = new Map<string, Talk>();
+  // A question that came in between two pages moves the others on: none is shown twice.
+  for (const r of new Map(requests.map((r) => [r.id, r])).values()) {
+    const key = r.conversation ? `c:${r.conversation}` : `r:${r.id}`;
+    const talk = talks.get(key);
+    if (talk) talk.requests.push(r);
+    else talks.set(key, { key, conversation: r.conversation, requests: [r] });
+  }
+  return [...talks.values()];
+}
+
+function Requests({ agent, path }: { agent: SupportAgent; path: string }) {
   const { t } = useTranslation();
   const { project } = useShell();
   const requests = useSupportRequests(project.id, agent.id);
-  const checkCost = useCheckCost();
+  const [deleting, setDeleting] = useState<Talk | null>(null);
   if (requests.isLoading) return <Spinner />;
-  if (requests.error) return <ErrorText error={requests.error} />;
-  if (!requests.data?.length) return <p className="text-fg-3">{t("support.noRequests")}</p>;
+  if (!requests.data) return <ErrorText error={requests.error} />;
+  const talks = talksOf(requests.data.pages.flat());
   return (
-    <ul className="rule-t">
-      {requests.data.map((r) => (
-        <li key={r.id} data-part="support-request" className="border-b border-line">
-          <details className="group">
-            <summary className="grid cursor-pointer list-none grid-cols-[9px_minmax(0,1fr)_auto] items-baseline gap-x-2.5 py-2.5 hover:bg-sunk">
-              <span className={clsx("mk", MARK[r.status])} aria-hidden />
-              <span className="min-w-0">
-                {r.question && <span className="line-clamp-2 font-medium group-open:line-clamp-none">{r.question}</span>}
-                <RequestFiles files={r.files} />
-                <span className="block text-fg-3">
-                  {t(`support.status.${r.status}`)}
-                  {r.status === "refused" && r.category ? ` (${categoryLabel(t, r.category)})` : ""}
-                  {r.status === "working" && r.activity ? ` · ${r.activity}` : ""}
-                  {r.conversation ? ` · ${r.conversation}` : ""}
-                  {r.reply_to ? ` · ${t("support.replyTo", { id: r.reply_to })}` : ""}
-                  {r.cost_usd ? ` · ${[r.model, formatCost(r.cost_usd)].filter(Boolean).join(" · ")}` : ""}
-                  {checkCost(r) && ` · ${checkCost(r)}`}
-                  {r.checked === "partial" && ` · ${t("support.check.partial")}`}
-                  {r.also_refused.length > 0 && ` · ${t("support.check.also", { count: r.also_refused.length })}`}
-                </span>
-              </span>
-              <span className="text-right whitespace-nowrap text-fg-3">{timeAgo(r.created_at)}</span>
-            </summary>
-            <div className="pb-3 pl-[19px] whitespace-pre-wrap">
-              {r.answer ? (
-                r.status === "refused" || r.status === "check_failed" ? (
-                  t("support.check.told", { text: r.answer })
-                ) : (
-                  r.answer
-                )
-              ) : r.error ? (
-                <span className="text-you-fg">{r.error}</span>
-              ) : (
-                <span className="text-fg-3">{t(r.status === "no_reply" ? "support.noReply" : "support.noAnswer")}</span>
-              )}
-              <RequestCheck request={r} />
+    <>
+      <ErrorText error={requests.error} />
+      {talks.length ? (
+        <ul className="space-y-4">
+          {talks.map((talk) => (
+            <li key={talk.key} data-part="support-conversation">
+              <div className="flex items-center gap-2 rule-b py-0.5">
+                <h3 className="min-w-0 flex-1 truncate font-semibold" title={talk.conversation || undefined}>
+                  {talk.conversation || t("support.singleQuestion")}
+                </h3>
+                <IconButton label={t(talk.conversation ? "support.deleteConversation" : "support.deleteQuestion")} onClick={() => setDeleting(talk)}>
+                  <Trash2 className="size-3.5" />
+                </IconButton>
+              </div>
+              <ul>
+                {talk.requests.map((r) => (
+                  <RequestRow key={r.id} request={r} />
+                ))}
+              </ul>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-fg-3">{t("support.noRequests")}</p>
+      )}
+      {requests.hasNextPage && (
+        <Button loading={requests.isFetchingNextPage} onClick={() => requests.fetchNextPage()}>
+          {t("docs.usage.more")}
+        </Button>
+      )}
+      {deleting && <DeleteTalk talk={deleting} path={path} onClose={() => setDeleting(null)} />}
+    </>
+  );
+}
+
+function DeleteTalk({ talk, path, onClose }: { talk: Talk; path: string; onClose: () => void }) {
+  const { t } = useTranslation();
+  const { project } = useShell();
+  const qc = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const remove = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      // The conversation's id is anything the bot sent: in the path, ".." would name the agent itself.
+      await api.del(talk.conversation ? `${path}/conversations?${new URLSearchParams({ conversation: talk.conversation })}` : `${path}/requests/${talk.requests[0].id}`);
+      // Also its refused messages and the numbers of the check.
+      await qc.invalidateQueries({ queryKey: qk.supportAgents(project.id) });
+      onClose();
+    } catch (err) {
+      setError(err);
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title={t(talk.conversation ? "support.deleteConversation" : "support.deleteQuestion")}
+      width="max-w-md"
+      footer={
+        <>
+          {!!error && (
+            <div className="w-full">
+              <ErrorText error={error} />
             </div>
-          </details>
-        </li>
-      ))}
-    </ul>
+          )}
+          <Button onClick={onClose}>{t("common.cancel")}</Button>
+          <Button variant="danger" icon={<Trash2 className="size-3.5" />} loading={busy} onClick={remove}>
+            {t("support.deleteForGood")}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-2">
+        <p className="line-clamp-3 font-medium wrap-anywhere">{talk.conversation || talk.requests[0].question || t("support.singleQuestion")}</p>
+        <p className="text-fg-2">{t(talk.conversation ? "support.deleteConversationHint" : "support.deleteQuestionHint")}</p>
+      </div>
+    </Modal>
+  );
+}
+
+function RequestRow({ request: r }: { request: SupportRequest }) {
+  const { t } = useTranslation();
+  const checkCost = useCheckCost();
+  return (
+    <li data-part="support-request" className="border-b border-line">
+      <details className="group">
+        <summary className="grid cursor-pointer list-none grid-cols-[9px_minmax(0,1fr)_auto] items-baseline gap-x-2.5 py-2.5 hover:bg-sunk">
+          <span className={clsx("mk", MARK[r.status])} aria-hidden />
+          <span className="min-w-0">
+            {r.question && <span className="line-clamp-2 font-medium group-open:line-clamp-none">{r.question}</span>}
+            <RequestFiles files={r.files} />
+            <span className="block text-fg-3">
+              {t(`support.status.${r.status}`)}
+              {r.status === "refused" && r.category ? ` (${categoryLabel(t, r.category)})` : ""}
+              {r.status === "working" && r.activity ? ` · ${r.activity}` : ""}
+              {r.reply_to ? ` · ${t("support.replyTo", { id: r.reply_to })}` : ""}
+              {r.cost_usd ? ` · ${[r.model, formatCost(r.cost_usd)].filter(Boolean).join(" · ")}` : ""}
+              {checkCost(r) && ` · ${checkCost(r)}`}
+              {r.checked === "partial" && ` · ${t("support.check.partial")}`}
+              {r.also_refused.length > 0 && ` · ${t("support.check.also", { count: r.also_refused.length })}`}
+            </span>
+          </span>
+          <span className="text-right whitespace-nowrap text-fg-3">{timeAgo(r.created_at)}</span>
+        </summary>
+        <div className="pb-3 pl-[19px] whitespace-pre-wrap">
+          {r.answer ? (
+            r.status === "refused" || r.status === "check_failed" ? (
+              t("support.check.told", { text: r.answer })
+            ) : (
+              r.answer
+            )
+          ) : r.error ? (
+            <span className="text-you-fg">{r.error}</span>
+          ) : (
+            <span className="text-fg-3">{t(r.status === "no_reply" ? "support.noReply" : "support.noAnswer")}</span>
+          )}
+          <RequestCheck request={r} />
+        </div>
+      </details>
+    </li>
   );
 }

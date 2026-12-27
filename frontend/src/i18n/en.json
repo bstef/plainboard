@@ -142,7 +142,7 @@
       "access": "Key and API",
       "accessHint": "How your bot or platform reaches it: the key, an example, limits and an optional webhook.",
       "requests": "Conversations",
-      "requestsHint": "The last questions it was asked, with its answers. Open a row to read the answer."
+      "requestsHint": "What it was asked, with its answers, by conversation. Open a row to read the answer. A conversation can be deleted for good, e.g. when somebody asks for it."
     },
     "model": "Model",
     "modelHint": "The default is a small, fast model: enough for most questions, and cheap.",
@@ -208,6 +208,12 @@
     "webhookSecret": "Webhook secret",
     "webhookSecretHint": "Check the signature with it: sha256= HMAC-SHA256 of the body.",
     "noRequests": "No questions yet.",
+    "singleQuestion": "Single question",
+    "deleteConversation": "Delete conversation",
+    "deleteQuestion": "Delete question",
+    "deleteForGood": "Delete for good",
+    "deleteConversationHint": "All its messages, answers and files are deleted, also those that were refused. This cannot be undone.",
+    "deleteQuestionHint": "The question, its answer and its files are deleted. This cannot be undone.",
     "noAnswer": "No answer yet.",
     "noReply": "Left unanswered: the message was not for it.",
     "files": {
