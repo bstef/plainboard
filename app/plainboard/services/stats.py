@@ -302,7 +302,7 @@ async def work_report(session: AsyncSession, project_id: int, days: int = 14) ->
         Conversation, Conversation.id == Message.conversation_id
     ).where(Conversation.agent_id.in_(list(is_manager)), Message.kind == "summary", Message.created_at >= before, Message.created_at < now)
     for agent_id, at, meta in await session.execute(markers):
-        kind = "fresh" if meta.get("fresh") else "provider" if meta.get("provider") else "conversation"
+        kind = "fresh" if meta.get("fresh") or meta.get("forgotten") else "provider" if meta.get("provider") else "conversation"
         summary(at, agent_id, kind, meta)
     states = select(FlowEvent.agent_id, FlowEvent.at, FlowEvent.data).where(
         FlowEvent.project_id == project_id, FlowEvent.kind == "ticket.state_written", FlowEvent.at >= before, FlowEvent.at < now
