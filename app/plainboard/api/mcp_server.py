@@ -146,7 +146,7 @@ async def ticket_of(session, project: Project, number: int) -> Task:  # noqa: AN
 
 def agent_ctx(session, project: Project) -> SimpleNamespace:  # noqa: ANN001
     """What the agent tools that only read need of their context."""
-    return SimpleNamespace(session=session, project=project, runs=caller().app.state.runs)
+    return SimpleNamespace(session=session, project=project, agent=None, runs=caller().app.state.runs)
 
 
 def attachment_url(attachment: Attachment) -> str:
