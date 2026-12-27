@@ -14,6 +14,10 @@ From outside, with a support agent's key (``Authorization: Bearer pbsa_...``), a
 - ``GET /api/v1/support/limits``: which files it takes (``SupportLimitsOut``).
 - ``GET /api/v1/support/requests/{id}?wait=``: where it stands (long polling up to ``wait`` seconds).
 - ``POST /api/v1/support/requests/{id}/cancel``.
+- For good (#325), 204 also when there is nothing (any more), with a switched-off agent too:
+  ``DELETE /api/v1/support/conversations/{conversation}`` (or ``conversations?conversation=``: for an id like ``..``, which
+  clients resolve in a path), ``DELETE /api/v1/support/messages/{message_id}`` (the id the bot sent it with; ``?conversation=``
+  for only that one's; or ``messages?id=``), ``DELETE /api/v1/support/requests/{id}`` (in a conversation with its messages).
 With the agent's check on (#319, services/support_check.py) a request may also end ``refused`` or ``check_failed``: its
 ``answer`` is then what to tell the asker, ``also_refused`` names further messages of the batch the check kept out.
 401 without a valid key (checked before the body is read), 403 switched off, 429 over its limits (Retry-After).
@@ -31,6 +35,7 @@ from fastapi import APIRouter, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
+from starlette.convertors import Convertor, register_url_convertor
 from starlette.datastructures import FormData, UploadFile
 
 from ..models import SupportAgent
@@ -48,6 +53,7 @@ from ..schemas import (
     SupportMessagesForm,
     SupportMessagesIn,
     SupportMessagesOut,
+    SupportReadAlongRow,
     SupportRefusedOut,
     SupportRequestIn,
     SupportRequestOut,
@@ -59,6 +65,21 @@ from ..services import support_files
 from ..services.errors import ServiceError
 from .deps import Runs, Session
 
+
+
+class AnyText(Convertor[str]):
+    """An id of the bot's own: slashes and line breaks too."""
+
+    regex = r"[\s\S]+"
+
+    def convert(self, value: str) -> str:
+        return value
+
+    def to_string(self, value: str) -> str:
+        return value
+
+
+register_url_convertor("anytext", AnyText())
 router = APIRouter(prefix="/api", tags=["support"])
 
 
@@ -206,6 +227,30 @@ async def cancel(request_id: str, session: Session, runs: Runs, authorization: s
     return _answer(await runs.support.cancel(session, request))
 
 
+@router.delete("/v1/support/conversations", status_code=204)
+@router.delete("/v1/support/conversations/{conversation:anytext}", status_code=204)
+async def forget_conversation(conversation: str, session: Session, runs: Runs, authorization: str | None = Header(default=None)) -> None:
+    agent = await support_service.caller(session, authorization, also_off=True)
+    await runs.support.forget_conversation(session, agent, conversation.strip())
+
+
+@router.delete("/v1/support/messages", status_code=204)
+async def forget_message_by_query(session: Session, runs: Runs, id: str = Query(min_length=1), conversation: str = "", authorization: str | None = Header(default=None)) -> None:
+    await forget_message(id, session, runs, conversation, authorization)
+
+
+@router.delete("/v1/support/messages/{message_id:anytext}", status_code=204)
+async def forget_message(message_id: str, session: Session, runs: Runs, conversation: str = "", authorization: str | None = Header(default=None)) -> None:
+    agent = await support_service.caller(session, authorization, also_off=True)
+    await runs.support.forget_message(session, agent, message_id.strip(), conversation.strip())
+
+
+@router.delete("/v1/support/requests/{request_id}", status_code=204)
+async def forget_request(request_id: str, session: Session, runs: Runs, authorization: str | None = Header(default=None)) -> None:
+    agent = await support_service.caller(session, authorization, also_off=True)
+    await runs.support.forget_request(session, agent, request_id)
+
+
 # --- for people of the project ------------------------------------------------------------------------------------
 
 
@@ -254,6 +299,23 @@ async def list_requests(project_id: int, agent_id: int, session: Session, runs: 
     rows = [await runs.support.current(session, r) for r in await support_service.requests(session, agent, limit, offset)]
     files = await support_files.of_requests(session, [r.id for r in rows])
     return [support_service.row_out(r, files.get(r.id, [])) for r in rows]
+
+
+@router.delete("/projects/{project_id}/support-agents/{agent_id}/requests/{request_id}", status_code=204)
+async def delete_request(project_id: int, agent_id: int, request_id: str, session: Session, runs: Runs) -> None:
+    await runs.support.forget_request(session, await support_service.get(session, project_id, agent_id), request_id)
+
+
+@router.get("/projects/{project_id}/support-agents/{agent_id}/conversations", response_model=list[SupportReadAlongRow])
+async def list_read_along(project_id: int, agent_id: int, session: Session, limit: int = Query(default=50, ge=1, le=200), offset: int = Query(default=0, ge=0)) -> list[SupportReadAlongRow]:
+    """Only those without a request: the others are in ``requests``."""
+    return await support_service.read_along(session, await support_service.get(session, project_id, agent_id), limit, offset)
+
+
+@router.delete("/projects/{project_id}/support-agents/{agent_id}/conversations", status_code=204)
+async def delete_conversation(project_id: int, agent_id: int, session: Session, runs: Runs, conversation: str = Query(min_length=1, pattern=r"\S")) -> None:
+    """The id as a query parameter: in the path a client resolves ``..`` to the route that deletes the agent."""
+    await runs.support.forget_conversation(session, await support_service.get(session, project_id, agent_id), conversation.strip())
 
 
 @router.put("/projects/{project_id}/support-agents/{agent_id}/check-key", response_model=SupportAgentOut)

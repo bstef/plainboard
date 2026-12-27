@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 import time
 from pathlib import Path
@@ -489,6 +490,22 @@ def resume_point(session_file: Path) -> str | None:
 def session_file(cwd: str | Path, session_id: str) -> Path:
     """Claude Code's transcript of a session started in ``cwd``."""
     return Path.home() / ".claude" / "projects" / re.sub(r"[^a-zA-Z0-9]", "-", str(cwd)) / f"{session_id}.jsonl"
+
+
+SESSION_ID = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def delete_sessions(ids: list[str]) -> None:
+    """A session's transcript with the results kept next to it, in whichever folder it ran, and its other traces."""
+    ids = [i for i in ids if SESSION_ID.fullmatch(i)]
+    home = shared_home()
+    folders = [p for p in (home / "projects").glob("*") if p.is_dir()]
+    for i in ids:
+        for path in [*(p for folder in folders for p in (folder / f"{i}.jsonl", folder / i)), home / "session-env" / i, home / "file-history" / i, home / "debug" / f"{i}.txt"]:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
 
 
 # The windows Claude Code reads from the headers of every model response (unifiedWindows): five_hour and
@@ -1122,6 +1139,9 @@ class ClaudeCodeProvider(Provider):
             log.info("Minimal turn for Claude's limits ended early: %s", str(exc)[:200])
         return list(windows.values()), sorted(covers)
 
+    def delete_sessions(self, ids: list[str]) -> None:
+        delete_sessions(ids)
+
     async def complete(self, spec: CompletionSpec) -> CompletionResult:
         with prompt_file(spec.system_prompt) as system_prompt_file:
             async with self._home(spec.credentials) as home:
@@ -1139,6 +1159,7 @@ class ClaudeCodeProvider(Provider):
             env=self.auth_env(spec.credentials, spec.model, home),
             stderr=stderr_tail.append,
             cli_path=claude_cli.binary(),
+            extra_args={"no-session-persistence": None},  # nothing goes on in it, and its prompt may hold texts of strangers
             **({"effort": spec.effort} if spec.effort else {}),
         )
         texts: list[str] = []

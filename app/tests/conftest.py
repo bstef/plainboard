@@ -545,6 +545,12 @@ class FakeRunner:
         removed = [TidyBranch(name=b, sha=f"{i + 1:040x}", how="squashed") for i, b in enumerate(getattr(self, "merged_branches", [])) if b not in spec.keep]
         return TidyResult(deleted=[b.name for b in removed], removed=removed, unmerged=getattr(self, "stale_branches", []), complete=getattr(self, "tidy_complete", True))
 
+    async def delete_sessions(self, spec):
+        self.database_free("delete_sessions")
+        if self.reachable:
+            self.deleted_sessions = getattr(self, "deleted_sessions", []) + spec.sessions
+        return CheckResult(ok=self.reachable, detail="")
+
     async def remove_files(self, spec):
         self.removed = getattr(self, "removed", []) + [spec]
         while getattr(self, "remove_holds", False):  # large folders: it takes a while

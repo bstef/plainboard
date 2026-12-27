@@ -38,7 +38,7 @@ async def get_project(ctx: ToolContext, _args) -> str:
     shares = await preview_service.shares_for_project(ctx.session, p.id)
     shared = "; ".join(f"{s.port} {s.access} until {s.expires_at:%Y-%m-%d}" for s in shares) or "none (all private)"
     return (
-        f"Name: {p.name}\nLanguage: {p.language or 'each person their own'}\nRepositories: {repos}\nWorkspace: {workspace}\nParallel agents: {parallel}\nAgent limit: {limit_text}\nShared previews: {shared}\n"
+        f"Name: {p.name}\nLanguage: {p.language or 'each person their own'}\nRepositories: {repos}\nWorkspace: {workspace}\nParallel agents: {parallel}\nAgent limit: {limit_text}\nShared previews: {shared}\nsignal_retention_days: {p.signal_retention_days} (unhandled signals; 0 = never deleted)\n"
         f"Auto-wake manager: {p.auto_wake_manager}\nBacklog when To do cannot start: {'worked on' if p.continue_with_backlog else 'left until the user moves it'}\nDescription:\n{p.description or '-'}\nSetup script:\n{p.setup_script or '-'}"
     )
 

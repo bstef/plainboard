@@ -86,7 +86,7 @@ def _line(agent) -> str:
     key = "key" if agent.key_hash else "no key"
     takes = ",".join([*(agent.file_types or []), *(["images"] if agent.images else [])]) or "none"
     check = f", check: {agent.check_mode}" if agent.check_mode else ""
-    return f"#{agent.id} {agent.name} [{'on' if agent.enabled else 'off'}, {key}{', only relevant' if agent.only_relevant else ''}{check}] {agent.model or 'default model'}; may: {allowed}; files: {takes}; notes: {len(agent.notes or [])}; fresh past {agent.context_tokens} tokens or {agent.idle_minutes} min, batch {agent.batch_seconds}s"
+    return f"#{agent.id} {agent.name} [{'on' if agent.enabled else 'off'}, {key}{', only relevant' if agent.only_relevant else ''}{check}] {agent.model or 'default model'}; may: {allowed}; files: {takes}; notes: {len(agent.notes or [])}; fresh past {agent.context_tokens} tokens or {agent.idle_minutes} min, batch {agent.batch_seconds}s; keep_days {agent.keep_days}"
 
 
 @tool(

@@ -3152,6 +3152,15 @@ class SupportAgentUpdate(SupportAgentConfig):
     webhook_url: str | None = Field(default=None, max_length=500)
 
 
+class SupportReadAlongRow(BaseModel):
+    """A conversation the agent only read along in: no request names it."""
+
+    conversation: str
+    messages: int
+    files: int
+    last_message_at: UTCDateTime
+
+
 class SupportAgentCreate(SupportAgentUpdate):
     name: str = Field(min_length=1, max_length=100)
 

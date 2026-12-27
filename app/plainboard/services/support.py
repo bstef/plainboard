@@ -19,17 +19,18 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 
 from sqlalchemy import delete as sql_delete
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy import update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import Project, SupportAgent, SupportFile, SupportMessage, SupportRequest, utcnow
+from ..models import InboxItem, Message, Project, Run, RunTrigger, SupportAgent, SupportErasure, SupportFile, SupportMessage, SupportRequest, utcnow
 from ..schemas import (
     SupportAgentConfig,
     SupportAgentCreate,
     SupportAgentUpdate,
     SupportCheckStats,
     SupportMessageIn,
+    SupportReadAlongRow,
     SupportRefusedOut,
     SupportRefusedRow,
     SupportRequestFile,
@@ -39,6 +40,7 @@ from ..schemas import (
 from ..security import encrypt
 from . import support_check, support_files
 from .errors import NotFound, ServiceError
+from .util import truncate
 
 PROVIDERS = ("claude_code",)  # no built-in tool at all (toolset "none") holds for Claude only: other providers' runs have a shell
 PERMISSIONS = ("code", "tickets", "search", "notes", "ask_manager")
@@ -169,8 +171,8 @@ async def revoke_key(session: AsyncSession, agent: SupportAgent) -> None:
     await session.commit()
 
 
-async def caller(session: AsyncSession, authorization: str | None) -> SupportAgent:
-    """The support agent a request comes for: 401 without its valid key, 403 switched off."""
+async def caller(session: AsyncSession, authorization: str | None, *, also_off: bool = False) -> SupportAgent:
+    """The support agent a request comes for: 401 without its valid key, 403 switched off (``also_off``: deleting works on)."""
     scheme, _, secret = (authorization or "").partition(" ")
     secret = secret.strip()
     if scheme.lower() != "bearer" or not secret:
@@ -178,7 +180,7 @@ async def caller(session: AsyncSession, authorization: str | None) -> SupportAge
     agent = await session.scalar(select(SupportAgent).where(SupportAgent.key_hash == _hash(secret)))
     if agent is None:
         raise ServiceError("This key is not valid (revoked or replaced).", 401)
-    if not agent.enabled:
+    if not agent.enabled and not also_off:
         raise ServiceError("This support agent is switched off.", 403)
     now = utcnow()
     if agent.last_used_at is None or now - agent.last_used_at > USED_EVERY:
@@ -192,12 +194,26 @@ def _today(now: datetime) -> tuple[datetime, str]:
     return start, str(int((start + timedelta(days=1) - now).total_seconds()) + 1)
 
 
+def _deleted_today(agent: SupportAgent, what: str) -> int:
+    counts = agent.deleted_counts or {}
+    return int(counts.get(what) or 0) if counts.get("day") == utcnow().date().isoformat() else 0
+
+
+def _count_deleted(agent: SupportAgent, requests: Sequence[SupportRequest], messages: Sequence[SupportMessage]) -> None:
+    start, _ = _today(utcnow())
+    agent.deleted_counts = {
+        "day": start.date().isoformat(),
+        "requests": _deleted_today(agent, "requests") + sum(r.created_at >= start for r in requests),
+        "messages": _deleted_today(agent, "messages") + sum(m.created_at >= start for m in messages),
+    }
+
+
 async def check_rate(session: AsyncSession, agent: SupportAgent) -> None:
     """429 over its turns a minute or a day (UTC). Only turns count: messages read along have their own limit."""
     now = utcnow()
     start, retry = _today(now)
     q = select(func.count(SupportRequest.id)).where(SupportRequest.support_agent_id == agent.id)
-    if (await session.scalar(q.where(SupportRequest.created_at >= start)) or 0) >= agent.rate_per_day:
+    if (await session.scalar(q.where(SupportRequest.created_at >= start)) or 0) + _deleted_today(agent, "requests") >= agent.rate_per_day:
         raise ServiceError(f"This support agent's {agent.rate_per_day} questions of today are used up.", 429, {"Retry-After": retry})
     recent = list((await session.scalars(q.with_only_columns(SupportRequest.created_at).where(SupportRequest.created_at > now - timedelta(minutes=1)).order_by(SupportRequest.created_at))).all())
     if len(recent) >= agent.rate_per_minute:
@@ -240,7 +256,7 @@ async def check_messages(session: AsyncSession, agent: SupportAgent, n: int) -> 
     now = utcnow()
     start, retry = _today(now)
     q = select(func.count(SupportMessage.id)).where(SupportMessage.support_agent_id == agent.id, SupportMessage.created_at >= start)
-    if (await session.scalar(q) or 0) + n > agent.messages_per_day:
+    if (await session.scalar(q) or 0) + _deleted_today(agent, "messages") + n > agent.messages_per_day:
         raise ServiceError(f"This support agent's {agent.messages_per_day} messages of today are used up.", 429, {"Retry-After": retry})
 
 
@@ -376,17 +392,205 @@ async def purge(session: AsyncSession, now: datetime | None = None) -> int:
     for agent_id, days in (await session.execute(select(SupportAgent.id, SupportAgent.keep_days))).all():
         cut = now - timedelta(days=max(1, days or 30))
         gone += (await session.execute(sql_delete(SupportMessage).where(SupportMessage.support_agent_id == agent_id, SupportMessage.created_at < cut))).rowcount or 0
-        q = sql_delete(SupportRequest).where(SupportRequest.support_agent_id == agent_id, SupportRequest.created_at < cut, SupportRequest.status.not_in(ACTIVE))
-        gone += (await session.execute(q)).rowcount or 0
-    for table, kept, ended in ((SupportMessage, MESSAGES_KEPT, ()), (SupportRequest, REQUESTS_KEPT, (SupportRequest.status.not_in(ACTIVE),))):
+        gone += await _purge_requests(session, SupportRequest.support_agent_id == agent_id, SupportRequest.created_at < cut)
+    for table, kept in ((SupportMessage, MESSAGES_KEPT), (SupportRequest, REQUESTS_KEPT)):
         q = select(table.support_agent_id, table.conversation).group_by(table.support_agent_id, table.conversation).having(func.count(table.id) > kept)
         for agent_id, conversation in (await session.execute(q)).all():
             mine = (table.support_agent_id == agent_id, table.conversation == conversation)
             last = await session.scalar(select(table.id).where(*mine).order_by(table.id.desc()).offset(kept).limit(1))
-            gone += (await session.execute(sql_delete(table).where(*mine, table.id <= last, *ended))).rowcount or 0
+            if table is SupportRequest:
+                gone += await _purge_requests(session, *mine, table.id <= last)
+            else:
+                gone += (await session.execute(sql_delete(table).where(*mine, table.id <= last))).rowcount or 0
     await session.commit()
     await support_files.sweep(session, files)
     return gone
+
+
+async def _purge_requests(session: AsyncSession, *where) -> int:
+    """Ended requests, and the traces of them no kept request of their conversation still needs."""
+    old = list((await session.scalars(select(SupportRequest).where(*where, SupportRequest.status.not_in(ACTIVE)))).all())
+    if not old:
+        return 0
+    ids = {r.id for r in old}
+    kept: dict[tuple[int, str], set[str]] = {}
+    for agent_id, conversation in {(r.support_agent_id, r.conversation) for r in old if r.conversation}:
+        rows = await session.scalars(select(SupportRequest).where(SupportRequest.support_agent_id == agent_id, SupportRequest.conversation == conversation))
+        kept[agent_id, conversation] = {s for r in rows.all() if r.id not in ids for s in _sessions(r)}
+    await leave_traces(session, [r for r in old if not r.conversation])
+    for key, sessions in kept.items():
+        await leave_traces(session, [r for r in old if (r.support_agent_id, r.conversation) == key], keep=sessions)
+    await session.flush()
+    for r in old:
+        await session.delete(r)
+    await session.flush()
+    return len(old)
+
+
+# --- deleting for good (#325) ---------------------------------------------------------------------------------------
+
+DELETED = "(a support agent's question, deleted)"  # what stays of it in the manager's chat
+
+
+def _sessions(r: SupportRequest) -> dict[str, list]:
+    if r.traces is not None:
+        return dict(r.traces.get("sessions") or {})
+    return {r.session_id: []} if r.session_id else {}
+
+
+async def leave_traces(session: AsyncSession, requests: Sequence[SupportRequest], *, keep: set[str] | frozenset[str] = frozenset(), asks_of: set[int] | None = None) -> None:
+    """Notes what else holds the texts of these requests, for orchestration/support.py to remove: their provider
+    sessions, but those in ``keep``, and the manager's turns they asked for (``asks_of``: only of these requests)."""
+    seen: set[str] = set(keep)
+    for r in requests:
+        for sid, at in _sessions(r).items():
+            if sid in seen:
+                continue
+            seen.add(sid)
+            runner_id = at[0] if at else await session.scalar(select(Project.runner_id).where(Project.id == r.project_id))
+            session.add(SupportErasure(runner_id=runner_id, provider=r.provider, session_id=sid, turn=at[1] if at else ""))
+        if asks_of is None or r.id in asks_of:
+            for run_id in await _asks(session, r):
+                session.add(SupportErasure(manager_run_id=run_id))
+
+
+async def _asks(session: AsyncSession, r: SupportRequest) -> list[int]:
+    if r.traces is not None:
+        return list(r.traces.get("asks") or [])
+    q = select(Run.id).where(  # before traces were kept: the support agents' questions to the manager while it ran
+        Run.project_id == r.project_id, Run.trigger == RunTrigger.ASK, Run.source_agent_id.is_(None), Run.input_text.startswith("Question from Support agent "),
+        Run.created_at >= r.created_at, Run.created_at <= (r.finished_at or utcnow()),
+    )  # fmt: skip
+    return list((await session.scalars(q)).all())
+
+
+async def blank_manager_run(session: AsyncSession, run: Run) -> tuple[list[Message], list[Message]]:
+    """The question and everything the manager wrote and looked up in the turn that answered it; its inbox updates of
+    that turn stay. Returns the messages that changed and the ones that went."""
+    began = run.input_text[:400]
+    changed, gone = [], []
+    for m in (await session.scalars(select(Message).where(Message.run_id == run.id))).all():
+        if m.role == "user":
+            m.content = DELETED
+            changed.append(m)
+        else:
+            gone.append(m)
+            await session.delete(m)
+    if began and began != DELETED:  # a restart repeats an interrupted turn's text as an update
+        items = (await session.scalars(select(InboxItem).where(InboxItem.agent_id == run.agent_id, InboxItem.text.contains(began, autoescape=True)))).all()
+        for item in items:
+            await session.delete(item)
+        if items:
+            q = select(Message).where(Message.role == "user", Message.run_id.in_(select(Run.id).where(Run.agent_id == run.agent_id, Run.id > run.id)))
+            for m in (await session.scalars(q)).all():
+                updates = (m.meta or {}).get("inbox") or []
+                if any(began in u for u in updates):
+                    m.meta = {**m.meta, "inbox": [u for u in updates if began not in u]}
+                    changed.append(m)
+    run.input_text, run.result_text = DELETED, None
+    return changed, gone
+
+
+def _of(agent: SupportAgent, conversation: str, table=SupportMessage):
+    return table.support_agent_id == agent.id, table.conversation == conversation
+
+
+async def messages_where(session: AsyncSession, *where) -> list[SupportMessage]:
+    return list((await session.scalars(select(SupportMessage).where(*where).order_by(SupportMessage.id).execution_options(populate_existing=True))).all())
+
+
+async def conversations_with(session: AsyncSession, agent: SupportAgent, message_id: str) -> list[str]:
+    q = select(SupportMessage.conversation).where(SupportMessage.support_agent_id == agent.id, SupportMessage.external_id == message_id).distinct()
+    return list((await session.scalars(q)).all())
+
+
+async def read_along(session: AsyncSession, agent: SupportAgent, limit: int, offset: int) -> list[SupportReadAlongRow]:
+    """Conversations with stored messages but no request (only read along), the latest first."""
+    asked = select(SupportRequest.id).where(SupportRequest.support_agent_id == agent.id, SupportRequest.conversation == SupportMessage.conversation).exists()
+    last = func.max(SupportMessage.id)
+    q = select(SupportMessage.conversation, func.count(SupportMessage.id), func.max(SupportMessage.created_at)).where(SupportMessage.support_agent_id == agent.id, ~asked)
+    rows = (await session.execute(q.group_by(SupportMessage.conversation).order_by(last.desc()).limit(limit).offset(offset))).all()
+    files = select(SupportMessage.conversation, func.count(SupportFile.id)).join(SupportFile, SupportFile.message_id == SupportMessage.id)
+    files = files.where(SupportMessage.support_agent_id == agent.id, SupportMessage.conversation.in_([r[0] for r in rows]), SupportFile.storage_name != "")
+    counts = {name: n for name, n in (await session.execute(files.group_by(SupportMessage.conversation))).all()}
+    return [SupportReadAlongRow(conversation=name, messages=n, files=counts.get(name, 0), last_message_at=at) for name, n, at in rows]
+
+
+async def _requests(session: AsyncSession, *where) -> list[SupportRequest]:
+    return list((await session.scalars(select(SupportRequest).where(*where).order_by(SupportRequest.id).execution_options(populate_existing=True))).all())
+
+
+async def _remove(session: AsyncSession, agent: SupportAgent, requests: Sequence[SupportRequest], messages: Sequence[SupportMessage]) -> list[tuple[int, str]]:
+    """Their rows, not committed yet; returns their files, for ``support_files.remove`` after the commit."""
+    ids, asked = [m.id for m in messages], [r.id for r in requests]
+    q = select(SupportFile.support_agent_id, SupportFile.storage_name).where(SupportFile.storage_name != "", or_(SupportFile.message_id.in_(ids), SupportFile.request_id.in_(asked)))
+    files = [(a, name) for a, name in (await session.execute(q)).all()]
+    await session.refresh(agent)
+    _count_deleted(agent, requests, messages)
+    await session.flush()
+    await session.execute(sql_delete(SupportMessage).where(SupportMessage.id.in_(ids)))
+    await session.execute(sql_delete(SupportRequest).where(SupportRequest.id.in_(asked)))
+    return files
+
+
+async def delete_conversation(session: AsyncSession, agent: SupportAgent, conversation: str) -> None:
+    requests, messages = await _requests(session, *_of(agent, conversation, SupportRequest)), await messages_where(session, *_of(agent, conversation))
+    await leave_traces(session, requests)
+    files = await _remove(session, agent, requests, messages)
+    await session.commit()
+    await support_files.remove(files)
+
+
+async def delete_alone(session: AsyncSession, agent: SupportAgent, request: SupportRequest) -> None:
+    """A question outside any conversation."""
+    requests = await _requests(session, SupportRequest.id == request.id)
+    await leave_traces(session, requests)
+    files = await _remove(session, agent, requests, [])
+    await session.commit()
+    await support_files.remove(files)
+
+
+async def delete_messages(
+    session: AsyncSession, agent: SupportAgent, conversation: str, messages: Sequence[SupportMessage], *, read: bool, cut_off: int | None, waiting: int | None, drop: int | None = None
+) -> tuple[set[int], bool]:  # fmt: skip
+    """Messages of a conversation and what repeats them. ``read``: a turn got one, so no later turn goes on in the
+    conversation's sessions. ``cut_off``: the request whose turn was cancelled for it, ``waiting``: the one not begun,
+    ``drop``: a request that goes with them. Returns the requests that went, and whether ``cut_off`` has to run again."""
+    ids, names = {m.id for m in messages}, {m.external_id for m in messages if m.external_id}
+    owners = {m.request_id for m in messages if m.request_id is not None}
+    requests = await _requests(session, *_of(agent, conversation, SupportRequest))
+    touched = [r for r in requests if r.id in owners | {drop, cut_off, waiting} or any(f"[{n}]" in r.question for n in names)]
+    mine: dict[int, list[SupportMessage]] = {r.id: [] for r in touched}
+    for m in await messages_where(session, *_of(agent, conversation), or_(SupportMessage.request_id.in_(list(mine)), SupportMessage.request_id.is_(None))):
+        owner = m.request_id if m.request_id is not None else waiting
+        if m.id not in ids and owner in mine:
+            mine[owner].append(m)
+    if read:
+        await leave_traces(session, requests, asks_of=owners | {i for i in (drop, cut_off) if i is not None})
+        for r in requests:
+            r.session_id, r.traces = None, {"asks": [] if r.id in owners or r.id in (drop, cut_off) else await _asks(session, r)}
+    for r in requests:
+        if any(e.get("message_id") in names for e in r.also_refused or []):
+            r.also_refused = [e for e in r.also_refused if e.get("message_id") not in names]
+    gone, again = [], False
+    for r in touched:
+        left = mine[r.id]
+        if r.id == drop or not any(m.asked for m in left) and (r.id in owners or r.id in (cut_off, waiting)):
+            gone.append(r)
+        else:
+            r.question = truncate(batch(left[-NEW_AT_MOST:], max(0, len(left) - NEW_AT_MOST)), 4000) if left else ""
+            if r.id in owners:
+                r.check_note = r.check_error = ""  # they name files
+            if r.reply_to in names:
+                r.answer, r.reply_to = "", next((m.external_id for m in reversed(left) if m.asked), "") if r.status in ACTIVE else ""
+            again = again or r.id == cut_off and r.status in ACTIVE
+        if r.id == cut_off and r.status in ACTIVE:
+            for m in left:  # no turn answered them: the next one gets them
+                m.request_id = None
+    files = await _remove(session, agent, gone, messages)
+    await session.commit()
+    await support_files.remove(files)
+    return {r.id for r in gone}, again
 
 
 def tool_names(agent: SupportAgent, features: frozenset[str] = frozenset(), files: bool = False) -> frozenset[str]:

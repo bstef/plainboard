@@ -17,7 +17,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import Response, StreamingResponse
-from plainboard_protocol import ACCOUNT_KEY_PATTERN, DEFAULT_ACCOUNT, BranchRef, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CommitRef, CompletionResult, CompletionSpec, Credentials, DeleteSpec, ErrorEvent, FolderMoves, NoticesReadEvent, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, JobPort, JobTiming, JobSpec, JobState, LeftoverResult, LeftoverSpec, LimitsEvent, MachineUsage, ProjectFiles, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, files_digest, PullRequestCheck, PullRequestRef, PullRequestState, RepoSpec, RerunRef, RunSpec, SkillFetch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamRef, UpstreamState
+from plainboard_protocol import ACCOUNT_KEY_PATTERN, DEFAULT_ACCOUNT, BranchRef, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CommitRef, CompletionResult, CompletionSpec, Credentials, DeleteSpec, ErrorEvent, FolderMoves, NoticesReadEvent, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, JobPort, JobTiming, JobSpec, JobState, LeftoverResult, LeftoverSpec, LimitsEvent, MachineUsage, ProjectFiles, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, files_digest, PullRequestCheck, PullRequestRef, PullRequestState, RepoSpec, RerunRef, RunSpec, SessionsDelete, SkillFetch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamRef, UpstreamState
 from plainboard_protocol.builds import BuildDescription, BuildPackSpec, BuildPlace, MirrorJobEnd, MirrorJobLength, MirrorJobSpec
 from pydantic import BaseModel, Field
 
@@ -321,6 +321,30 @@ async def _snapshot(spec: RunSpec, workspace: Path) -> None:
         errors.record(f"Snapshot of {workspace}", exc)
 
 
+_ending: dict[str, asyncio.Task] = {}  # every turn until its process has ended, also one whose stream the app left
+SESSION_WAIT_SECONDS = 20.0
+
+
+def _until_ended(run_id: str, task: asyncio.Task) -> None:
+    _ending[run_id] = task
+    task.add_done_callback(lambda _: _ending.pop(run_id, None))
+
+
+@app.post("/sessions/delete", response_model=CheckResult)
+async def delete_sessions(body: SessionsDelete) -> CheckResult:
+    if tasks := [t for run_id in body.runs if (t := _ending.get(run_id)) is not None]:
+        _, open_ = await asyncio.wait(tasks, timeout=SESSION_WAIT_SECONDS)
+        if open_:
+            return CheckResult(ok=False, detail="A turn of these sessions has not ended yet")
+    for run_id in body.runs:
+        _logs.pop(run_id, None)  # its stream holds the texts as well
+    try:
+        await asyncio.to_thread(get_provider(body.provider).delete_sessions, body.sessions)
+    except Exception as exc:
+        return CheckResult(ok=False, detail=str(exc)[:400])
+    return CheckResult(ok=True, detail="")
+
+
 @app.post("/runs")
 async def start_run(spec: RunSpec) -> StreamingResponse:
     if spec.run_id in _active:
@@ -332,6 +356,7 @@ async def start_run(spec: RunSpec) -> StreamingResponse:
     queue: asyncio.Queue[str | None] = asyncio.Queue()
     task = asyncio.create_task(_execute(spec, queue))
     _active[spec.run_id] = task
+    _until_ended(spec.run_id, task)
 
     async def stream() -> AsyncIterator[str]:
         try:
@@ -357,6 +382,7 @@ def _start_kept(spec: RunSpec) -> StreamingResponse:
     kept = _logs[spec.run_id] = RunLog()
     task = asyncio.create_task(_execute(spec, kept))  # type: ignore[arg-type]  # RunLog has the queue's put
     _active[spec.run_id] = task
+    _until_ended(spec.run_id, task)
 
     def ended(_task: asyncio.Task) -> None:
         if _active.get(spec.run_id) is task:

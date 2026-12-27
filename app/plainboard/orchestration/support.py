@@ -19,6 +19,10 @@ makes one turn after it. So a conversation has at most one turn running and one 
 With the agent's check on (#319, support_check.py) the new messages are checked first; what it keeps out never reaches a
 turn, and a request none of whose questions passed ends ``refused`` or ``check_failed`` without one.
 
+Deleting (#325, ``forget_*``) holds the conversation's gate, so that no turn of it begins meanwhile, and cancels the one
+that runs; a cancelled turn then writes nothing but its costs. What lies elsewhere (the provider's transcript on a
+runner, a manager's turn still running) is noted as ``SupportErasure`` and tried again until it is gone (``_erase``).
+
 ``ask_manager`` (tools/support.py) queues a question to the manager like ``ask_agent`` and waits for its answer;
 the request says ``asking_manager`` meanwhile. When a turn ends, a ``Run`` without its text is stored on the
 manager (trigger ``support``) for the statistics, the request holds the answer and its cost.
@@ -30,18 +34,22 @@ import asyncio
 import logging
 import secrets
 import time
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from weakref import WeakValueDictionary
 
 import httpx
-from plainboard_protocol import ProviderInfo, RunSpec, ToolBridgeSpec, WorkspaceSpec
+from plainboard_protocol import ProviderInfo, RunSpec, SessionsDelete, ToolBridgeSpec, WorkspaceSpec
+from sqlalchemy import delete as sql_delete
 from sqlalchemy import select
+from sqlalchemy.exc import InvalidRequestError
 
 from ..config import get_config
-from ..models import Agent, Project, Run, RunStatus, RunTrigger, SupportAgent, SupportFile, SupportMessage, SupportRequest, utcnow
-from ..schemas import SupportMessageIn
+from ..events import bus
+from ..models import Agent, Project, Run, RunStatus, RunTrigger, SupportAgent, SupportErasure, SupportFile, SupportMessage, SupportRequest, utcnow
+from ..schemas import MessageOut, RunOut, SupportMessageIn
 from ..services import accounts as account_service
 from ..services import agents as agent_service
 from ..services import docs_assistant as assistant
@@ -51,7 +59,7 @@ from ..services import repositories as repo_service
 from ..services import settings as settings_service
 from ..services import support as support_service
 from ..services import support_files
-from ..services.errors import ServiceError
+from ..services.errors import NotFound, ServiceError
 from ..services.util import truncate
 from ..tools import registry
 from . import prompts, questions, support_check
@@ -65,6 +73,7 @@ MAX_TURNS = 30
 FOLDER = ".support"  # the empty workspace of an agent that may not read the code
 WEBHOOK_SECONDS = 10.0
 RESTARTED = "Interrupted: PlainBoard restarted. Ask again."
+ERASE_AGAIN = (2.0, 10.0, 60.0, 300.0, 900.0)  # seconds until traces that could not be removed are tried again
 BATCH_AT_MOST = 4  # times batch_seconds a turn waits for more messages at most, also in a steady stream
 
 
@@ -78,6 +87,9 @@ class Turn:
     conversation: str = ""
     images: bool = False  # its model sees images
     checks: bool = False  # its agent checks messages: only files of checked ones are read
+    over: bool = False  # cancelled for a deletion: nothing of it is stored any more
+    sessions: dict[str, list] = field(default_factory=dict)  # SupportRequest.traces
+    asks: list[int] = field(default_factory=list)
 
 
 class Support:
@@ -92,6 +104,15 @@ class Support:
         self._sooner: dict[int, asyncio.Event] = {}  # request id -> set when its due time changed
         self._slots: dict[int, asyncio.Semaphore] = {}  # support agent -> its turns at once
         self._own: dict[int, list[int]] = {}  # request id -> the messages it was made for
+        self._gates: WeakValueDictionary[tuple[int, str], asyncio.Lock] = WeakValueDictionary()  # held while a turn begins or a deletion runs
+        self._turns: dict[int, Turn] = {}  # request id -> its turn at the provider
+        self._ending: dict[int, asyncio.Task[None]] = {}  # request id -> storing its end, which no cancel cuts off
+        self._stored: set[int] = set()  # requests whose end is stored, only their webhook is still called
+        self._quiet: set[int] = set()  # requests being deleted: their turn stores nothing
+        self._erasing: asyncio.Task[None] | None = None
+        self._erase_now = asyncio.Event()
+        self._erase_lock = asyncio.Lock()
+        self._hooks: set[asyncio.Task[None]] = set()
         self._intake = asyncio.Lock()  # one call's files at a time are checked and stored: bounds the memory they take
 
     # --- the API's side ------------------------------------------------------------------------------------------
@@ -168,23 +189,34 @@ class Support:
             await s.flush()
             request.question = support_service.with_files(question, files)
         await s.commit()
-        key = (agent.id, conversation) if conversation else None
+        self._begin(request.id, agent, (agent.id, conversation) if conversation else None, delay, own)
+        return request
+
+    def _begin(self, request_id: int, agent: SupportAgent, key: tuple[int, str] | None, delay: int, own: Sequence[int] = ()) -> None:
         if key:
             now = time.monotonic()
-            self._waiting[key] = request.id
-            self._due[request.id] = (now + delay, now + max(delay, BATCH_AT_MOST * agent.batch_seconds))
-            self._sooner[request.id] = asyncio.Event()
-            self._own[request.id] = list(own)
-        self._tasks[request.id] = asyncio.create_task(self._work(request.id, agent.id, key), name=f"support-{request.id}")
-        return request
+            self._waiting[key] = request_id
+            self._due[request_id] = (now + delay, now + max(delay, BATCH_AT_MOST * agent.batch_seconds))
+            self._sooner[request_id] = asyncio.Event()
+            self._own[request_id] = list(own)
+        self._tasks[request_id] = asyncio.create_task(self._work(request_id, agent.id, key), name=f"support-{request_id}")
+
+    def _open(self, request: SupportRequest) -> bool:
+        return request.status in support_service.ACTIVE and (request.id in self._tasks or request.id in self._quiet)
+
+    async def _refresh(self, s, request: SupportRequest) -> None:
+        try:
+            await s.refresh(request)
+        except InvalidRequestError:
+            raise NotFound("Request not found") from None  # deleted meanwhile
 
     async def current(self, s, request: SupportRequest) -> SupportRequest:
         """The request as it stands; one still open that no turn answers any more was cut off by a restart."""
-        if request.status in support_service.ACTIVE and request.id not in self._tasks:
+        if request.status in support_service.ACTIVE and not self._open(request):
             # Its turn may have ended after this was read: its task goes only once the end is stored.
             await s.commit()
-            await s.refresh(request)
-        if request.status in support_service.ACTIVE and request.id not in self._tasks:
+            await self._refresh(s, request)
+        if request.status in support_service.ACTIVE and not self._open(request):
             request.status, request.error, request.finished_at = support_service.FAILED, RESTARTED, utcnow()
             await s.commit()
         return request
@@ -192,14 +224,14 @@ class Support:
     async def wait(self, s, request: SupportRequest, seconds: int) -> SupportRequest:
         """Long polling: back when it has ended, or after ``seconds``."""
         deadline = time.monotonic() + seconds
-        while request.status in support_service.ACTIVE and request.id in self._tasks and (left := deadline - time.monotonic()) > 0:
+        while self._open(request) and (left := deadline - time.monotonic()) > 0:
             event = self._changed.setdefault(request.id, asyncio.Event())
             await s.commit()  # no transaction is held while waiting
             try:
                 await asyncio.wait_for(event.wait(), left)
             except TimeoutError:
                 pass
-            await s.refresh(request)
+            await self._refresh(s, request)
         return await self.current(s, request)
 
     async def cancel(self, s, request: SupportRequest) -> SupportRequest:
@@ -214,6 +246,206 @@ class Support:
             await s.commit()
             self._tell(request.id)
         return request
+
+    # --- deleting for good -----------------------------------------------------------------------------------------
+
+    def _gate(self, key: tuple[int, str]) -> asyncio.Lock:
+        gate = self._gates.get(key)
+        if gate is None:
+            gate = self._gates[key] = asyncio.Lock()
+        return gate
+
+    async def _silence(self, request_id: int, key: tuple[int, str] | None) -> None:
+        """Cancels its turn (or its waiting for one) for good: back once nothing of it is stored any more."""
+        self._quiet.add(request_id)
+        turn = self._turns.get(request_id)
+        if turn is not None:
+            turn.over = True
+        task = self._tasks.get(request_id)
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if (ending := self._ending.get(request_id)) is not None:
+            await asyncio.wait({ending})
+        self._clear(request_id, key)  # also when it was cancelled before it began
+        if turn is not None:
+            await self._trace(turn)
+
+    async def forget_conversation(self, s, agent: SupportAgent, conversation: str) -> None:
+        """A whole conversation, also what waits in it or is answered right now; an unknown one is fine."""
+        if not conversation:
+            return
+        key = (agent.id, conversation)
+        await s.commit()  # no transaction is held while waiting
+        async with self._gate(key):
+            cut_off = {i for i in (self._running.get(key), self._waiting.get(key)) if i is not None}
+            try:
+                for request_id in cut_off:
+                    await self._silence(request_id, key)
+                await support_service.delete_conversation(s, agent, conversation)
+            finally:
+                self._release(cut_off)
+        await self.erase_soon()
+
+    async def forget_request(self, s, agent: SupportAgent, public_id: str) -> None:
+        """One question with its answer; in a conversation also the messages it answered."""
+        try:
+            request = await support_service.request(s, agent, public_id)
+        except NotFound:
+            return
+        if request.conversation:
+            own = [SupportMessage.request_id == request.id]
+            if request.id in self._own:  # its turn has not begun: only what it was made for
+                own = [SupportMessage.id.in_(self._own[request.id])]
+            await self._forget_messages(s, agent, request.conversation, own, drop=request.id)
+            return
+        await s.commit()
+        try:
+            await self._silence(request.id, None)
+            await support_service.delete_alone(s, agent, request)
+        finally:
+            self._release({request.id})
+        await self.erase_soon()
+
+    async def forget_message(self, s, agent: SupportAgent, message_id: str, conversation: str = "") -> None:
+        """The message with this id of the platform, in every conversation of the agent that has one."""
+        if not message_id:
+            return
+        for name in [conversation] if conversation else await support_service.conversations_with(s, agent, message_id):
+            await self._forget_messages(s, agent, name, [SupportMessage.external_id == message_id])
+
+    async def _forget_messages(self, s, agent: SupportAgent, conversation: str, which: list, drop: int | None = None) -> None:
+        key = (agent.id, conversation)
+        where = (SupportMessage.support_agent_id == agent.id, SupportMessage.conversation == conversation, *which)
+        await s.commit()
+        async with self._gate(key):
+            messages = await support_service.messages_where(s, *where)
+            await s.commit()
+            if not messages and drop is None:
+                return
+            running, waiting = self._running.get(key), self._waiting.get(key)
+            # Read along only: no turn has it, so none is cut off for it. One that has not said yet what it took may.
+            read = drop is not None and drop != waiting or any(m.request_id is not None for m in messages) or running is not None and running not in self._run_ids
+            cut_off = running if read and running not in self._stored else None
+            touched = {i for i in (cut_off, waiting) if i is not None}
+            try:
+                if cut_off is not None:
+                    await self._silence(cut_off, key)
+                    messages = await support_service.messages_where(s, *where)
+                gone, again = await support_service.delete_messages(s, agent, conversation, messages, read=read, cut_off=cut_off, waiting=waiting, drop=drop)
+                if waiting in gone:
+                    await self._silence(waiting, key)
+                elif waiting is not None and waiting in self._own:
+                    self._own[waiting] = [i for i in self._own[waiting] if i not in {m.id for m in messages}]
+                if cut_off is not None and cut_off not in gone:
+                    await self._go_on(s, agent, key, cut_off, again)
+            finally:
+                self._release(touched)
+        await self.erase_soon()
+
+    async def _go_on(self, s, agent: SupportAgent, key: tuple[int, str], request_id: int, again: bool) -> None:
+        """A turn cut off because one of its messages was deleted: its others are answered by the waiting turn, else by
+        the same request once more, so that whoever polls it gets the answer."""
+        request = await s.get(SupportRequest, request_id, populate_existing=True)
+        if again:
+            request.status, request.activity = support_service.QUEUED, ""
+            await s.commit()
+            if key not in self._waiting:
+                self._quiet.discard(request_id)
+                self._begin(request_id, agent, key, 0)
+                return
+            request.status, request.finished_at = support_service.CANCELLED, utcnow()
+            await s.commit()
+        if agent.webhook_url:
+            body = support_service.out(request).model_dump_json().encode()
+            hook = asyncio.create_task(self._webhook(agent.webhook_url, agent.webhook_secret, body))
+            self._hooks.add(hook)
+            hook.add_done_callback(self._hooks.discard)
+
+    def _release(self, requests: set[int]) -> None:
+        for request_id in requests:
+            self._quiet.discard(request_id)
+            self._tell(request_id)
+
+    async def _trace(self, turn: Turn) -> None:
+        """Keeps where else the turn's texts are now."""
+        async with self.runs._sm() as s:
+            request = await s.get(SupportRequest, turn.request_id)
+            if request is not None:
+                request.traces = {"sessions": dict(turn.sessions), "asks": list(turn.asks)}
+                await s.commit()
+
+    async def erase_soon(self) -> None:
+        """Removes the traces noted (``SupportErasure``): the manager's now, the runners' in the background."""
+        await self._erase(runners=False)
+        self._erase_now.set()
+        if self._erasing is None or self._erasing.done():
+            self._erasing = asyncio.create_task(self._keep_erasing(), name="support-erase")
+
+    async def _keep_erasing(self) -> None:
+        tries = 0
+        while True:
+            self._erase_now.clear()
+            try:
+                if not await self._erase():
+                    return
+            except Exception:
+                log.exception("Traces of deleted support questions not removed")
+            try:
+                await asyncio.wait_for(self._erase_now.wait(), ERASE_AGAIN[min(tries, len(ERASE_AGAIN) - 1)])
+                tries = 0
+            except TimeoutError:
+                tries += 1
+
+    async def _erase(self, runners: bool = True) -> bool:
+        """True: something is left for later."""
+        async with self._erase_lock:
+            async with self.runs._sm() as s:
+                rows = list((await s.scalars(select(SupportErasure).order_by(SupportErasure.id))).all())
+                for row in rows:
+                    if row.manager_run_id is not None:
+                        await self._erase_manager(s, row)
+                await s.commit()
+            if not runners:
+                return False
+            hub = self.runs.runners
+            groups: dict[tuple[int | None, str], list[SupportErasure]] = {}
+            for row in rows:
+                if row.manager_run_id is None:
+                    groups.setdefault((row.runner_id, row.provider), []).append(row)
+            for (runner_id, provider), mine in groups.items():
+                if self.runs.runnerless or not hub.connected(runner_id):
+                    continue
+                spec = SessionsDelete(provider=provider, sessions=[r.session_id for r in mine], runs=sorted({r.turn for r in mine if r.turn}))
+                done = await hub.client(runner_id).delete_sessions(spec)
+                if not done.ok:
+                    log.warning("Sessions of deleted support questions not removed on runner %s yet: %s", runner_id, done.detail)
+                    continue
+                async with self.runs._sm() as s:
+                    await s.execute(sql_delete(SupportErasure).where(SupportErasure.id.in_([r.id for r in mine])))
+                    await s.commit()
+            async with self.runs._sm() as s:
+                return await s.scalar(select(SupportErasure.id).limit(1)) is not None
+
+    async def _erase_manager(self, s, row: SupportErasure) -> None:
+        """The question in the manager's chat. A turn not begun is cancelled; one that runs may do other work as well
+        (its updates), so it ends first."""
+        run = await s.get(Run, row.manager_run_id, populate_existing=True)
+        if run is not None and run.status == RunStatus.QUEUED:
+            await s.commit()
+            await self.runs.cancel_run(run.id)
+            run = await s.get(Run, row.manager_run_id, populate_existing=True)
+        if run is not None and (run.status in (RunStatus.QUEUED, RunStatus.RUNNING) or run.id in self.runs._running):
+            return
+        changed, gone = await support_service.blank_manager_run(s, run) if run is not None else ([], [])
+        await s.delete(row)
+        await s.commit()
+        if run is not None:
+            for m in changed:
+                bus.publish(run.project_id, "message.updated", MessageOut.model_validate(m))
+            for m in gone:
+                bus.publish(run.project_id, "message.deleted", {"id": m.id, "conversation_id": m.conversation_id})
+            bus.publish(run.project_id, "run.upserted", RunOut.model_validate(run))
 
     def _tell(self, request_id: int) -> None:
         if event := self._changed.pop(request_id, None):
@@ -254,14 +486,26 @@ class Support:
                 if key:
                     await self._hold(request_id, key)
                 await slot.acquire()
+                if key:
+                    try:
+                        async with self._gate(key):  # from now on new messages make the next turn
+                            if self._waiting.get(key) == request_id:
+                                del self._waiting[key]
+                            self._running[key] = request_id
+                    except asyncio.CancelledError:
+                        slot.release()
+                        raise
             except asyncio.CancelledError:
                 await asyncio.shield(self._finish(request_id, None, None, error="", cancelled=True))
                 raise
             try:
-                if key:  # from now on new messages make the next turn
-                    self._waiting.pop(key, None)
-                    self._running[key] = request_id
                 try:
+                    if own := self._own.get(request_id):  # all deleted between being stored and this request
+                        async with self.runs._sm() as s:
+                            if await s.scalar(select(SupportMessage.id).where(SupportMessage.id.in_(own)).limit(1)) is None:
+                                await s.execute(sql_delete(SupportRequest).where(SupportRequest.id == request_id))
+                                await s.commit()
+                                return
                     checked = await support_check.check(self.runs, request_id, self._own.get(request_id, ()))
                     if checked is not None and checked.status:
                         await self._finish(request_id, None, None, error="", answer=checked.answer, status=checked.status)
@@ -280,16 +524,17 @@ class Support:
             finally:
                 slot.release()
         finally:
-            if key and self._waiting.get(key) == request_id:
-                del self._waiting[key]
-            if key and self._running.get(key) == request_id:
-                del self._running[key]
-            self._due.pop(request_id, None)
-            self._own.pop(request_id, None)
-            self._sooner.pop(request_id, None)
-            self._tasks.pop(request_id, None)
-            self._run_ids.pop(request_id, None)
+            self._clear(request_id, key)
             self._tell(request_id)
+
+    def _clear(self, request_id: int, key: tuple[int, str] | None) -> None:
+        if key and self._waiting.get(key) == request_id:
+            del self._waiting[key]
+        if key and self._running.get(key) == request_id:
+            del self._running[key]
+        for kept in (self._due, self._own, self._sooner, self._tasks, self._run_ids, self._turns, self._ending):
+            kept.pop(request_id, None)
+        self._stored.discard(request_id)
 
     async def _prepare(self, request_id: int, checked: support_check.Outcome | None = None) -> tuple[RunSpec, RunContext]:
         from .run_manager import RunContext, _features
@@ -374,6 +619,7 @@ class Support:
             request.session_id, request.session_cost_usd = session_id, session_cost
             await s.commit()
         self._run_ids[request_id] = run_id
+        self._turns[request_id] = turn
         self._tell(request_id)
         return spec, ctx
 
@@ -386,6 +632,13 @@ class Support:
         cancelled = False
         last_text = ""
         session_id = spec.resume_session_id
+        turn: Turn = ctx.support
+
+        async def in_session(sid: str) -> None:
+            if sid not in turn.sessions:
+                turn.sessions[sid] = [self.runs.runners.runner_id(ctx.project_id), str(ctx.run_id)]
+                await asyncio.shield(self._trace(turn))
+
         self.runs._tokens[ctx.token] = ctx
         try:
             async for event in self.runs.runners.of(ctx.project_id).stream_run(spec):
@@ -395,11 +648,14 @@ class Support:
                     await self._set(request_id, activity=truncate(event.name.removeprefix("mcp__plainboard__"), 100))
                 elif event.type == "session":
                     session_id = event.session_id
+                    await in_session(session_id)
                 elif event.type == "limits" and ctx.account_key:
                     async with self.runs._sm() as s:
                         await limits_service.record(s, ctx.account_key, event.windows, complete=event.complete, covers=event.covers)
                 elif event.type == "result":
                     result = event
+                    if event.session_id:
+                        await in_session(event.session_id)
                 elif event.type == "error":
                     error, cancelled = event.message, event.cancelled
         except asyncio.CancelledError:
@@ -422,7 +678,12 @@ class Support:
             answer = ctx.redact((result.text if result is not None else "") or last_text) if not error and not cancelled else ""
             await asyncio.shield(self._finish(request_id, ctx, result, error=ctx.redact(error or ""), cancelled=cancelled, answer=answer, session_id=session_id, started=started))
 
-    async def _finish(self, request_id: int, ctx: RunContext | None, result, *, error: str, cancelled: bool = False, answer: str = "", session_id: str | None = None, started=None, status: str = "") -> None:
+    async def _finish(self, request_id: int, ctx: RunContext | None, result, **how) -> None:
+        """Stores how it ended; no cancel cuts it off, and a deletion waits for it (``_silence``)."""
+        self._ending[request_id] = task = asyncio.create_task(self._end(request_id, ctx, result, **how))
+        await asyncio.shield(task)
+
+    async def _end(self, request_id: int, ctx: RunContext | None, result, *, error: str, cancelled: bool = False, answer: str = "", session_id: str | None = None, started=None, status: str = "") -> None:
         """Stores how it ended (and, after a turn, its run for the statistics), then calls the webhook. ``status``: as
         its check decided, with ``answer`` for the asker."""
         try:
@@ -430,6 +691,7 @@ class Support:
                 request = await s.get(SupportRequest, request_id)
                 if request is None or request.status not in support_service.ACTIVE:
                     return
+                quiet = request_id in self._quiet
                 cost = 0.0
                 if result is not None:
                     request.context_tokens = result.context_tokens
@@ -438,14 +700,19 @@ class Support:
                         cost = result.session_cost_usd - request.session_cost_usd if result.session_cost_usd >= request.session_cost_usd else result.session_cost_usd
                         request.session_cost_usd = result.session_cost_usd
                 agent = await s.get(SupportAgent, request.support_agent_id)
-                reply_to, answer = support_service.reply(answer) if not status else ("", answer)
-                request.reply_to = reply_to or request.reply_to
-                request.status = support_service.CANCELLED if cancelled else support_service.FAILED if error else status or support_service.ANSWERED
-                if request.status == support_service.ANSWERED and support_service.skipped(agent, answer):
-                    request.status, answer = support_service.NO_REPLY, ""
-                request.answer, request.error, request.activity = answer, truncate(error, 500) if error and not cancelled else "", ""
-                request.session_id = session_id if not error and not cancelled else None
-                request.cost_usd, request.finished_at = cost, utcnow()
+                if quiet:
+                    s.expire(request)  # it is being deleted: only the turn's costs are kept
+                    await s.refresh(request)
+                    error = ""
+                if not quiet:
+                    reply_to, answer = support_service.reply(answer) if not status else ("", answer)
+                    request.reply_to = reply_to or request.reply_to
+                    request.status = support_service.CANCELLED if cancelled else support_service.FAILED if error else status or support_service.ANSWERED
+                    if request.status == support_service.ANSWERED and support_service.skipped(agent, answer):
+                        request.status, answer = support_service.NO_REPLY, ""
+                    request.answer, request.error, request.activity = answer, truncate(error, 500) if error and not cancelled else "", ""
+                    request.session_id = session_id if not error and not cancelled else None
+                    request.cost_usd, request.finished_at = cost, utcnow()
                 if ctx is not None:
                     s.add(
                         Run(
@@ -458,7 +725,8 @@ class Support:
                         )
                     )  # fmt: skip
                 await s.commit()
-                url, secret = (agent.webhook_url, agent.webhook_secret) if agent else ("", "")
+                self._stored.add(request_id)
+                url, secret = (agent.webhook_url, agent.webhook_secret) if agent and request_id not in self._quiet else ("", "")
                 body = support_service.out(request).model_dump_json().encode()
         except Exception:
             log.exception("Support request %s not stored", request_id)
@@ -488,17 +756,29 @@ class Support:
             if manager is None or not manager.enabled:
                 raise ServiceError("The manager cannot answer now. Answer with what you know.")
             busy_run = await s.scalar(select(Run.id).where(Run.agent_id == manager.id, Run.status == RunStatus.RUNNING).limit(1))
+            if turn.over:
+                raise ServiceError("This question was deleted.")
             run = await self.runs.enqueue(s, manager, RunTrigger.ASK, prompts.ask_prompt(asker, question))
+            turn.asks.append(run.id)
+            if turn.over:
+                s.add(SupportErasure(manager_run_id=run.id))
+                await s.commit()
+        if turn.over:
+            await self.erase_soon()
+            raise ServiceError("This question was deleted.")
+        await self._trace(turn)
         if busy_run:
             await self.runs.runners.of(ctx.project_id).notify_run(busy_run, prompts.ask_notice(asker, question))
         future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self.runs._waiters[run.id] = future
-        await self._set(turn.request_id, status=support_service.ASKING)
+        if not turn.over:
+            await self._set(turn.request_id, status=support_service.ASKING)
         try:
             return await asyncio.wait_for(future, ASK_BUSY_TIMEOUT_SECONDS if busy_run else ASK_TIMEOUT_SECONDS)
         except TimeoutError:
             return "The manager has not answered in time. Answer with what you know."
         finally:
             self.runs._waiters.pop(run.id, None)
-            await self._set(turn.request_id, status=support_service.WORKING)
+            if not turn.over:
+                await self._set(turn.request_id, status=support_service.WORKING)
 

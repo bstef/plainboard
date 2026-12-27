@@ -251,6 +251,9 @@ BRIEFING = {
   messages_per_day. The same conversation goes on in the same session until it passes context_tokens (default 40000)
   or rests idle_minutes (default 10); then a fresh one starts with a short recap. Messages and requests go after
   keep_days (default 30).
+  Deleted in the chat: DELETE /api/v1/support/messages/<id the bot sent it with>, /conversations/<conversation> or
+  /requests/<id> (same key, ids URL-encoded) deletes it for good with its files, 204 also when it is gone already. Only the
+  bot and people under Support delete, you have no tool for it.
   Files (logs, configs, screenshots): which text file types and whether images, people set under Support, none by
   default; GET /api/v1/support/limits (same key) tells the bot. Sent as multipart; a refused file fails nothing, the
   answer names it in files_refused (code, text):
