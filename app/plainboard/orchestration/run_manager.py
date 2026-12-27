@@ -92,6 +92,7 @@ from ..services import runners as runner_service
 from ..services import secrets as secret_service
 from ..services import timing as timing_service
 from ..services import todos as todo_service
+from ..services import own_notes as own_note_service
 from ..services import scratchpad as scratchpad_service
 from ..services import search as search_service
 from ..services import accounts as account_service
@@ -604,12 +605,8 @@ class RunManager:
                 agent = await s.get(Agent, assignment.agent_id)
                 if agent is None:
                     continue
-                creator = await s.get(Agent, assignment.created_by_agent_id) if assignment.created_by_agent_id else None
-                task = await s.get(Task, assignment.task_id) if assignment.task_id else None
-                from_name = creator.name if creator else "PlainBoard" if assignment.landing_id or assignment.train_id else "the user"
-                state = "" if assignment.landing_id or assignment.train_id else await ticket_state.text_for(s, assignment.task_id)
                 run = await self.enqueue(
-                    s, agent, RunTrigger.ASSIGNMENT, prompts.assignment_prompt(assignment, from_name, task, state),
+                    s, agent, RunTrigger.ASSIGNMENT, await self._assignment_text(s, assignment),
                     task_id=assignment.task_id, assignment_id=assignment.id, source_agent_id=assignment.created_by_agent_id, effort=assignment.effort, paused_ok=True,
                 )  # fmt: skip
                 assignment.run_id = run.id
@@ -617,6 +614,14 @@ class RunManager:
                 await flow_log.record(s, assignment.project_id, "assignment.adopted", assignment_id=assignment.id, agent_id=agent.id, task_id=assignment.task_id)
             except Exception:
                 log.exception("Could not give assignment %s its turn", assignment.id)
+
+    @staticmethod
+    async def _assignment_text(s: AsyncSession, assignment: Assignment) -> str:
+        creator = await s.get(Agent, assignment.created_by_agent_id) if assignment.created_by_agent_id else None
+        task = await s.get(Task, assignment.task_id) if assignment.task_id else None
+        from_name = creator.name if creator else "PlainBoard" if assignment.landing_id or assignment.train_id else "the user"
+        state = "" if assignment.landing_id or assignment.train_id else await ticket_state.text_for(s, assignment.task_id)
+        return prompts.assignment_prompt(assignment, from_name, task, state)
 
     async def _report_interrupted(self, s: AsyncSession, run: Run) -> None:
         """An interrupted turn outside an open assignment is not retried (it may be half done): tell whoever can decide."""
@@ -2145,9 +2150,13 @@ class RunManager:
                     prompts.language_note(project.language),
                 )
                 board = "\n\n".join(c for c in checks if c)
+            elif held is not None and conv.session_topic is None:
+                # Its memory was reset in the middle of this work (reset_memory): it gets the assignment again.
+                conv.session_topic = _topic(held)
+                board = f"{prompts.assignment_opening('', [], True)}\n\n{await self._assignment_text(s, held)}"
             elif run.trigger == RunTrigger.ASSIGNMENT and assignment:
                 # Context belongs to the piece of work: another ticket starts without the earlier conversation.
-                topic = f"task:{assignment.task_id}" if assignment.task_id else f"assignment:{assignment.id}"
+                topic = _topic(assignment)
                 fresh = conv.session_topic != topic
                 if fresh:
                     marker = await self.context.new_topic(s, conv, topic, before_id=message.id)
@@ -2493,6 +2502,22 @@ class RunManager:
         finally:
             self._busy_agents.discard(agent_id)
             self._wake.set()
+
+    async def reset_memory(self, s: AsyncSession, agent: Agent, *, delete_notes: bool = False) -> None:
+        """Start the agent anew (ContextManager.forget). Refused during a turn: its end would bring the old
+        session back. Until this is done no turn of the agent starts."""
+        if agent.id in self._busy_agents:
+            raise ServiceError("Agent is working; try again when it is idle")
+        self._busy_agents.add(agent.id)
+        try:
+            await self.context.forget(s, agent, await agent_service.conversation_for(s, agent.id))
+            await scratchpad_service.clear(s, agent.id)
+            if delete_notes:
+                await own_note_service.delete_written_by_agents(s, agent.id)
+        finally:
+            self._busy_agents.discard(agent.id)
+            self._wake.set()
+        await agent_service.publish(s, agent)
 
     def waits_for(self, agent: Agent) -> str | None:
         """Why a queued turn of the agent has not started, if not for another turn of it (shown in its chat)."""
@@ -2901,6 +2926,10 @@ class RunManager:
             if (ctx.tools is None or ctx.support is not None) and not result.is_error and not result.images:
                 result.text = ctx.outputs.compact(name, result.text, ctx.redact)
             return result
+
+
+def _topic(assignment: Assignment) -> str:
+    return f"task:{assignment.task_id}" if assignment.task_id else f"assignment:{assignment.id}"
 
 
 def _session_lost(error: str | None) -> bool:

@@ -6,7 +6,7 @@ from fastapi import APIRouter, File, Request, UploadFile
 from sqlalchemy import select
 
 from ..models import Project, Run, RunStatus
-from ..schemas import AttachmentOut, ChatMessageIn, ConversationOut, MessageOut, RunOut
+from ..schemas import AttachmentOut, ChatMessageIn, ConversationOut, MemoryReset, MessageOut, RunOut
 from ..services import agents as agent_service
 from ..services import board as board_service
 from ..services import mentions as mention_service
@@ -85,6 +85,14 @@ async def reset_session(agent_id: int, session: Session) -> dict[str, bool]:
     conv.context_tokens = 0
     await session.commit()
     await agent_service.publish(session, agent)
+    return {"reset": True}
+
+
+@router.post("/agents/{agent_id}/reset-memory")
+async def reset_memory(agent_id: int, body: MemoryReset, session: Session, runs: Runs) -> dict[str, bool]:
+    """The agent starts anew: its next turn knows nothing of the conversation so far. The chat keeps its messages."""
+    agent = await agent_service.get(session, agent_id)
+    await runs.reset_memory(session, agent, delete_notes=body.delete_notes)
     return {"reset": True}
 
 

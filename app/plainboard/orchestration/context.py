@@ -269,22 +269,39 @@ class ContextManager:
         return Turn(conv.system_prompt, prompts.fresh_session_prompt(recent, head), None)
 
     @staticmethod
-    async def new_topic(session: AsyncSession, conv: Conversation, topic: str, *, before_id: int) -> Message | None:
+    async def new_topic(session: AsyncSession, conv: Conversation, topic: str | None, *, before_id: int | None = None, forgotten: bool = False) -> Message | None:
         """Start a member's next piece of work with a fresh context: nothing is summarized, the earlier
         conversation is simply not carried along. What must outlive it is in the member's own notes, the
         project notes, the ticket and the repository. Returns the marker for the chat, if there was a
-        session to end."""
+        session to end. ``forgotten``: a person reset the agent's memory (``forget``); that is always marked."""
         marker = None
-        if conv.provider_session_id or conv.summary:
-            marker = Message(conversation_id=conv.id, role="system", kind="summary", content="", meta={"tokens_before": conv.context_tokens, "fresh": True})
+        if forgotten or conv.provider_session_id or conv.summary:
+            meta = {"tokens_before": conv.context_tokens, "forgotten" if forgotten else "fresh": True}
+            marker = Message(conversation_id=conv.id, role="system", kind="summary", content="", meta=meta)
             session.add(marker)
             conv.compressions += 1
-        last = await session.scalar(select(func.max(Message.id)).where(Message.conversation_id == conv.id, Message.id < before_id))
+        earlier = select(func.max(Message.id)).where(Message.conversation_id == conv.id)
+        last = await session.scalar(earlier if before_id is None else earlier.where(Message.id < before_id))
         conv.provider_session_id, conv.summary, conv.context_tokens = None, None, 0
         conv.summary_until_message_id = max(conv.summary_until_message_id, last or 0)
         conv.session_topic = topic
         await session.commit()
         return marker
+
+    async def forget(self, session: AsyncSession, agent: Agent, conv: Conversation) -> None:
+        """The agent's next turn knows nothing of the conversation so far: no session, no summary (also none
+        still being made), no earlier messages. They stay in the chat, before the marker. Only while the
+        agent is held busy, so no turn of it runs."""
+        if making := self.summarizing.get(agent.id):
+            making.cancel()
+            await asyncio.wait([making])
+        self.summarizing.pop(agent.id, None)  # cancelled before it began, it did not do this itself
+        self.holding.discard(agent.id)
+        self.ready.pop(agent.id, None)
+        self.carry.discard(agent.id)
+        self.early_checks.pop(agent.id, None)
+        marker = await self.new_topic(session, conv, None, forgotten=True)
+        bus.publish(agent.project_id, "message.created", MessageOut.model_validate(marker))
 
     @staticmethod
     def provider_compacted(conv: Conversation, tokens_before: int) -> Message:
@@ -302,8 +319,15 @@ class ContextManager:
             conv.provider_session_id = None
             await session.commit()
             return False
+        await session.refresh(conv)
+        if not self._extends(summary, conv):  # the memory was reset while the summary was made
+            return False
         await self._apply(session, agent, conv, summary)
         return True
+
+    @staticmethod
+    def _extends(summary: Summary, conv: Conversation) -> bool:
+        return (summary.base_until, summary.base_summary) == (conv.summary_until_message_id, conv.summary)
 
     async def summarize(self, session: AsyncSession, agent: Agent, conv: Conversation, *, before_id: int | None = None, early_run_id: int | None = None) -> Summary | None:
         """Make the summary; nothing of the conversation is changed. None: nothing to summarize."""
@@ -372,7 +396,7 @@ class ContextManager:
         is (a new piece of work or another compression since: it is dropped). Only while the agent is
         busy, so no turn of it runs. The next fresh session gets everything said since it began verbatim."""
         summary = self.ready.pop(agent.id, None)
-        if summary is None or (summary.base_until, summary.base_summary) != (conv.summary_until_message_id, conv.summary):
+        if summary is None or not self._extends(summary, conv):
             return False
         await self._apply(session, agent, conv, summary)
         self.carry.add(agent.id)

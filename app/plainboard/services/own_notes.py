@@ -88,6 +88,11 @@ async def delete(session: AsyncSession, notes: list[AgentNote]) -> None:
     bus.publish(project_id, "ownnote.deleted", {"ids": ids})
 
 
+async def delete_written_by_agents(session: AsyncSession, agent_id: int) -> None:
+    """All notes of a member except those from the user."""
+    await delete(session, [n for n in await for_agent(session, agent_id) if n.created_by_agent_id is not None])
+
+
 async def counts(session: AsyncSession, agent_ids: list[int]) -> dict[int, int]:
     if not agent_ids:
         return {}

@@ -182,6 +182,9 @@ limits apply. An answer that arrives after a timeout goes to the asker's inbox i
 - Above `agent.context_limit_tokens` (default 120k): summarise every uncovered message except the last
   `keep_recent_messages` text messages, using `agent.summary_model` via `runner /complete`. Large
   transcripts are summarised in chunks. Then drop the session and record a `summary` message.
+- `POST /agents/{id}/reset-memory` (`RunManager.reset_memory`, `ContextManager.forget`): the next turn gets neither
+  summary nor earlier messages, a summary still being made is cancelled, and scratchpads of open assignments are
+  emptied. Refused during a turn. `reset-session` only drops the provider session.
 - Fresh session: system prompt + `## Memory` (summary) + recent messages verbatim (truncated) + the new
   turn. This also works unchanged for stateless providers.
 - A provider may compact its own session, e.g. mid-run near the model's context limit (`compaction`

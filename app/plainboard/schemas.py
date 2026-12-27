@@ -1641,6 +1641,10 @@ class NoteOut(ORM):
     updated_at: UTCDateTime
 
 
+class MemoryReset(BaseModel):
+    delete_notes: bool = False  # also the agent's own notes, never those from the user
+
+
 class AgentNoteBody(BaseModel):
     text: str = Field(min_length=1, max_length=500)
 

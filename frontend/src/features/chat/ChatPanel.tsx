@@ -20,6 +20,7 @@ import { useChatOutbox } from "./chatOutbox";
 import { useShell } from "../layout/shell-context";
 import { AskDialog } from "./AskDialog";
 import { LimitsRing } from "./LimitsRing";
+import { ResetMemoryDialog } from "./ResetMemoryDialog";
 import { CHAT_ROW, Head, MessageItem, usePeople, writtenParts } from "./MessageItem";
 import { movedFrom, takePlace, toEndOf, type Place } from "./readingPlace";
 import { StoppingAgents } from "./StoppingAgents";
@@ -119,7 +120,7 @@ export function ChatPanel({
     .sort((a, b) => a.at - b.at || a.index - b.index);
   // What the agent writes in one go reads as one answer: the name stands on its first part only.
   const said = (m: (typeof messages)[number] | null) => !!m && m.role !== "user" && (m.kind === "text" || m.kind === "files");
-  const shown = timeline.filter(({ message }) => !message || details || (message.kind !== "tool" && message.kind !== "summary"));
+  const shown = timeline.filter(({ message }) => !message || details || (message.kind !== "tool" && message.kind !== "summary") || message.meta.forgotten);
   // What the agent writes before it still uses a tool in the same turn is a step on the way, not its
   // answer (#208): it stays readable, but set apart from the answer that ends the turn.
   const interim = useMemo(() => {
@@ -364,7 +365,7 @@ export function ChatPanel({
           </Select>
         </div>
         {details && <ContextGauge used={conversation.data?.context_tokens ?? agent.context_tokens} limit={agent.context_limit_tokens} base={agent.base_context_tokens} />}
-        <ChatMenu agentId={agentId} cost={agent.total_cost_usd} context={contextText} disabled={!!running || !canWrite} details={details} onDetails={setDetails} />
+        <ChatMenu agentId={agentId} agentName={agent.name} cost={agent.total_cost_usd} context={contextText} disabled={!!running || !canWrite} details={details} onDetails={setDetails} />
         {onExpand && (
           <IconButton label={t("chat.expand")} onClick={onExpand}>
             <Maximize2 className="size-4" />
@@ -543,6 +544,7 @@ function ContextGauge({ used, limit, base }: { used: number; limit: number; base
 /** What one rarely needs for a conversation: details on/off, compress, fresh session, context and cost. */
 function ChatMenu({
   agentId,
+  agentName,
   cost,
   context,
   disabled,
@@ -550,6 +552,7 @@ function ChatMenu({
   onDetails,
 }: {
   agentId: number;
+  agentName: string;
   cost: number;
   context: string;
   disabled: boolean;
@@ -561,6 +564,7 @@ function ChatMenu({
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [resetting, setResetting] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const [menuRef, inView] = useInView<HTMLDivElement>(open);
   useDismiss(ref, open, () => setOpen(false));
@@ -601,10 +605,21 @@ function ChatMenu({
           <div className="my-1 border-t border-line" />
           <MenuItem label={t("chat.compressNow")} hint={t("chat.compressHint")} busy={busy === "compress"} disabled={disabled} onClick={() => action("compress")} />
           <MenuItem label={t("chat.resetSession")} hint={t("chat.resetHint")} busy={busy === "reset-session"} disabled={disabled} onClick={() => action("reset-session")} />
+          <MenuItem
+            label={t("chat.resetMemory")}
+            hint={t("chat.resetMemoryHint")}
+            busy={false}
+            disabled={disabled}
+            onClick={() => {
+              setOpen(false);
+              setResetting(true);
+            }}
+          />
           <div className="border-t border-line px-2 py-1.5 text-fg-3">{t("chat.context", { context })} · {t("chat.totalCost", { cost: formatCost(cost) })}</div>
           {note && <div className="px-2 pb-1.5 text-you-fg">{note}</div>}
         </div>
       )}
+      {resetting && <ResetMemoryDialog agentId={agentId} agentName={agentName} onClose={() => setResetting(false)} />}
     </div>
   );
 }

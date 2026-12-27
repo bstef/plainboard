@@ -132,3 +132,15 @@ def test_a_restart_keeps_the_scratchpad_and_the_agent_hears_of_it(client, projec
     assert _notes(client, assignment_id) == "step 3 of 5"  # archived, not gone
     resumed = next(s for s in runner(client).specs if "PlainBoard was restarted" in s.prompt)
     assert "<scratchpad>\nstep 3 of 5\n</scratchpad>" in resumed.prompt
+
+
+def test_a_memory_reset_empties_the_scratchpad_and_hands_the_open_assignment_out_again(client, project):
+    pid = project["id"]
+    dev = make_dev(client, pid)
+    assignment = _running_assignment(client, pid, dev, "BANANA")
+    assert client.post(f"/api/agents/{dev['id']}/reset-memory", json={}).status_code == 200
+    assert _notes(client, assignment) is None
+    chat(client, agents_by_slug(client, pid)["manager"]["id"], "TOOL message_agent " + json.dumps({"agent": "dev", "message": "go on"}))
+    wait_for(lambda: idle(client, pid) and any(s.workspace.path.endswith("/dev") for s in runner(client).specs))
+    prompt = next(s.prompt for s in runner(client).specs if s.workspace.path.endswith("/dev"))
+    assert "nothing of your earlier conversation" in prompt and "Review it\n\nx" in prompt and "go on" in prompt and "BANANA" not in prompt
