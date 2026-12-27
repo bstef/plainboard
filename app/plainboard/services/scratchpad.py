@@ -54,6 +54,12 @@ async def save(session: AsyncSession, assignment: Assignment, text: str) -> str:
     return f"Scratchpad saved ({len(text)} of {CAP} chars)."
 
 
+async def clear(session: AsyncSession, agent_id: int) -> None:
+    """Empty those of the agent's open assignments: its memory is reset."""
+    for a in list(await session.scalars(select(Assignment).where(Assignment.agent_id == agent_id, Assignment.status.in_(OPEN), Assignment.scratchpad.is_not(None)))):
+        await save(session, a, "")
+
+
 async def append(session: AsyncSession, assignment: Assignment, text: str) -> str:
     before = assignment.scratchpad or ""
     return await save(session, assignment, f"{before}\n{text.strip()}" if before else text)

@@ -19,7 +19,7 @@ import { HandOverMessage, handOverOf } from "./HandOverMessage";
 export const CHAT_ROW = "border-b border-line px-4 py-2.5";
 const LINK = "shrink-0 underline decoration-line-2 underline-offset-[3px] hover:decoration-current";
 
-/** `details` shows tool activity, compression markers and full event cards; otherwise the chat
+/** `details` shows tool activity, compression markers (that of a memory reset always shows) and full event cards; otherwise the chat
  * stays clean (messages only, events as one-line notes). `follows`: the agent wrote the message
  * before it too, a moment ago, so a design may leave the name out. `interim`: written before a tool
  * call of the same turn, a step on the way rather than the answer. */
@@ -40,7 +40,7 @@ export const MessageItem = memo(function MessageItem({
     case "tool":
       return details ? <ToolStep message={message} /> : null;
     case "summary":
-      return details ? <SummaryDivider message={message} /> : null;
+      return details || message.meta.forgotten ? <SummaryDivider message={message} agentName={agent.name} /> : null;
     case "error":
       return (
         <div data-part="msg" data-role="error" className={clsx(CHAT_ROW, "flex items-start gap-2 bg-you-bg text-you-fg")}>
@@ -345,15 +345,15 @@ function ToolLine({ message }: { message: Message }) {
   );
 }
 
-function SummaryDivider({ message }: { message: Message }) {
+function SummaryDivider({ message, agentName }: { message: Message; agentName: string }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
-  const label = message.meta.fresh ? "chat.freshContext" : message.meta.provider ? "chat.compactedByProvider" : "chat.compressed";
+  const label = message.meta.forgotten ? "chat.memoryReset" : message.meta.fresh ? "chat.freshContext" : message.meta.provider ? "chat.compactedByProvider" : "chat.compressed";
   return (
     <div className="rule-b">
       <button type="button" onClick={() => setOpen(!open)} disabled={!message.content} aria-expanded={open} className="flex w-full items-center gap-2 px-4 py-2 text-left text-fg-2 enabled:hover:text-fg">
         <Archive className="size-4 shrink-0 text-fg-3" />
-        {t(label, { tokens: formatTokens(message.meta.tokens_before ?? 0) })}
+        {t(label, { tokens: formatTokens(message.meta.tokens_before ?? 0), name: agentName })}
       </button>
       {open && (
         <div className="border-t border-line bg-sunk px-4 py-2.5">

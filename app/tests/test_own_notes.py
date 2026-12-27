@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+
 from conftest import agents_by_slug, idle, wait_for
 from test_orchestration import chat, make_dev, runner
 from test_todos import tool_results
@@ -142,3 +144,57 @@ def test_manager_reads_and_edits_the_own_notes_of_members(client, project):
     wait_for(lambda: idle(client, pid))
     assert "not available" in tool_results(client, dev["id"])[-1]
 
+
+
+def test_a_memory_reset_leaves_nothing_of_the_conversation_and_notes_only_go_on_request(client, project):
+    pid = project["id"]
+    dev = make_dev(client, pid, context_limit_tokens=5000, keep_recent_messages=1)
+    url, fake = f"/api/agents/{dev['id']}", runner(client)
+
+    def reset(**body):
+        return client.post(f"{url}/reset-memory", json=body)
+
+    def next_turn():
+        turns = len(fake.specs)
+        chat(client, dev["id"], "SAY hi")
+        wait_for(lambda: idle(client, pid) and len(fake.specs) == turns + 1)
+        spec = fake.specs[-1]
+        assert spec.resume_session_id is None
+        for old in ("SUMMARY", "BANANA"):
+            assert old not in spec.system_prompt and old not in spec.prompt
+        return spec
+
+    chat(client, dev["id"], 'TOOL remember {"text": "Use pnpm"}\nSAY BANANA')
+    wait_for(lambda: idle(client, pid))
+    client.post(f"{url}/notes", json={"text": "Answer in German"})
+    # Past the hard limit: the next turn would wait for the summary, which is still being made.
+    fake.summary_hold = True
+    chat(client, dev["id"], "SAY BANANA again\nCONTEXT 9000")
+    wait_for(lambda: idle(client, pid) and fake.completions)
+    assert reset().status_code == 200
+    fake.summary_hold = False
+    spec = next_turn()
+    assert "Use pnpm" in spec.system_prompt and "Answer in German" in spec.system_prompt
+    conv = client.get(f"{url}/conversation").json()
+    assert sum("BANANA" in m["content"] for m in conv["messages"]) >= 2  # people still see it
+    assert [m["meta"].get("forgotten") for m in conv["messages"] if m["kind"] == "summary"] == [True] and not conv["has_summary"]
+
+    # One a person asked for, finishing after the reset.
+    chat(client, dev["id"], "SAY BANANA")
+    wait_for(lambda: idle(client, pid))
+    fake.summary_hold, made = True, len(fake.completions)
+    with ThreadPoolExecutor(1) as pool:
+        compressing = pool.submit(client.post, f"{url}/compress")
+        wait_for(lambda: len(fake.completions) > made)
+        assert reset(delete_notes=True).status_code == 200
+        fake.summary_hold = False
+        assert compressing.result().json() == {"compressed": False}
+    spec = next_turn()
+    assert "Use pnpm" not in spec.system_prompt and "Answer in German" in spec.system_prompt
+
+    chat(client, dev["id"], "HOLD")
+    wait_for(lambda: agents_by_slug(client, pid)["dev"]["status"] == "running")
+    refused = reset()
+    assert refused.status_code == 400 and "working" in refused.json()["detail"]
+    fake.released = True
+    wait_for(lambda: idle(client, pid))
