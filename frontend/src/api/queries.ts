@@ -46,6 +46,7 @@ import type {
   IdeaVersion,
   Stats,
   SupportAgent,
+  SupportReadAlong,
   SupportRequest,
   Task,
   TaskDetail,
@@ -102,6 +103,7 @@ export const qk = {
   ideaVersions: (id: number) => ["ideaVersions", id] as const,
   supportAgents: (pid: number) => ["supportAgents", pid] as const,
   supportRequests: (pid: number, id: number) => ["supportAgents", pid, id, "requests"] as const,
+  supportReadAlong: (pid: number, id: number) => ["supportAgents", pid, id, "read-along"] as const,
 };
 
 export interface AuthStatus {
@@ -164,6 +166,14 @@ export const useSupportRequests = (pid: number, id: number) =>
     initialPageParam: 0,
     getNextPageParam: (last, pages) => (last.length === SUPPORT_PAGE ? pages.length * SUPPORT_PAGE : undefined),
     refetchInterval: (q) => (q.state.data?.pages.some((p) => p.some((r) => !r.finished_at)) ? 5000 : false),
+  });
+/** Conversations a support agent only read along in, page by page. */
+export const useSupportReadAlong = (pid: number, id: number) =>
+  useInfiniteQuery({
+    queryKey: qk.supportReadAlong(pid, id),
+    queryFn: ({ pageParam }) => api.get<SupportReadAlong[]>(`/projects/${pid}/support-agents/${id}/conversations?limit=${SUPPORT_PAGE}&offset=${pageParam}`),
+    initialPageParam: 0,
+    getNextPageParam: (last, pages) => (last.length === SUPPORT_PAGE ? pages.length * SUPPORT_PAGE : undefined),
   });
 /** Whether everything is paused. On the way to rest it is asked often: that is what tells when the server can be restarted. */
 export const usePause = () =>

@@ -2206,6 +2206,14 @@ export interface SupportRequestFile {
   refused: string;
 }
 
+/** GET .../support-agents/{id}/conversations?limit=50&offset=0: those it only read along in (no question), the newest first. */
+export interface SupportReadAlong {
+  conversation: string;
+  messages: number;
+  files: number;
+  last_message_at: string;
+}
+
 /** GET .../support-agents/{id}/refused?days=30&status=&category=&limit=50&offset=0: {items, total}, the newest first. */
 export interface SupportRefused {
   items: SupportRefusedMessage[];
