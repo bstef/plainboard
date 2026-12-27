@@ -155,12 +155,15 @@ export const useAgents = (pid: number) =>
   useQuery({ queryKey: qk.agents(pid), queryFn: () => api.get<Agent[]>(`/projects/${pid}/agents`) });
 export const useSupportAgents = (pid: number) =>
   useQuery({ queryKey: qk.supportAgents(pid), queryFn: () => api.get<SupportAgent[]>(`/projects/${pid}/support-agents`) });
-/** A support agent's last questions, newest first; looked at again while one is open. */
+const SUPPORT_PAGE = 50;
+/** A support agent's questions, newest first, page by page; looked at again while one is open. */
 export const useSupportRequests = (pid: number, id: number) =>
-  useQuery({
+  useInfiniteQuery({
     queryKey: qk.supportRequests(pid, id),
-    queryFn: () => api.get<SupportRequest[]>(`/projects/${pid}/support-agents/${id}/requests?limit=50`),
-    refetchInterval: (q) => (q.state.data?.some((r) => !r.finished_at) ? 5000 : false),
+    queryFn: ({ pageParam }) => api.get<SupportRequest[]>(`/projects/${pid}/support-agents/${id}/requests?limit=${SUPPORT_PAGE}&offset=${pageParam}`),
+    initialPageParam: 0,
+    getNextPageParam: (last, pages) => (last.length === SUPPORT_PAGE ? pages.length * SUPPORT_PAGE : undefined),
+    refetchInterval: (q) => (q.state.data?.pages.some((p) => p.some((r) => !r.finished_at)) ? 5000 : false),
   });
 /** Whether everything is paused. On the way to rest it is asked often: that is what tells when the server can be restarted. */
 export const usePause = () =>
