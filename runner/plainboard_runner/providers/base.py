@@ -36,6 +36,12 @@ class Provider(ABC):
     limits_complete: bool = False
     sees_images: bool = False  # ``complete`` shows the model ``CompletionSpec.images``
 
+    reads_between_steps: bool = True  # a message sent to a working agent reaches it after its current step
+
+    def answers_from(self, spec: RunSpec) -> str:
+        """Who answers the turn's requests, as people know it; empty where that is not certain (another address)."""
+        return ""
+
     @abstractmethod
     def info(self) -> ProviderInfo: ...
 

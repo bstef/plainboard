@@ -74,6 +74,10 @@ def begin(path: str | Path) -> Iterator[None]:
             _begins[folder] -= 1
 
 
+def deletes_in(path: str | Path) -> bool:
+    return _folder(path) in _deleting
+
+
 async def starting(path: str | Path, limit: float | None = None) -> bool:
     """Before a turn or job starts in a folder: a cleanup there deletes nothing more, what it deletes right now is waited
     for. False: it still does after ``limit`` seconds."""

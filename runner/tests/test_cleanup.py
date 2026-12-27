@@ -509,7 +509,7 @@ def test_a_start_waits_for_a_cleanup_the_app_gave_up_on_and_nothing_more_goes_th
     monkeypatch.setattr(workspace, "WORKSPACES_ROOT", ws)
     turns, late = [], secrets.token_hex(8)
 
-    async def prepare(spec, credentials):
+    async def prepare(spec, credentials, say):
         turns.append(spec.path)
         raise workspace.WorkspaceError("far enough")
 

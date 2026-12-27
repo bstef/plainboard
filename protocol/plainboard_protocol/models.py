@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, Field, TypeAdapter
@@ -151,6 +152,7 @@ class RunSpec(BaseModel):
     mcp_servers: list[McpServerSpec] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
     skills: list[SkillSpec] = Field(default_factory=list)
+    phases: bool = False  # the app understands ``PhaseEvent``: without this none is sent (an app from before them)
 
 
 class CompletionSpec(BaseModel):
@@ -877,6 +879,19 @@ class NoticesReadEvent(BaseModel):
     keys: list[str] = Field(default_factory=list)
 
 
+class PhaseEvent(BaseModel):
+    """What the turn does or waits for from ``at`` on, where no other event says it. ``phase`` is one of: prepare, cleanup
+    (one in its folder), fetch and clone (``detail``: the repository), setup, setup_wait (the same script in another turn),
+    start (the model's program), model (its answer; ``detail``: who gives it, where that is certain), retry (after an API
+    error), helpers (sub-agents), compact. An app shows one it does not know as plain work."""
+
+    type: Literal["phase"] = "phase"
+    phase: str
+    detail: str = ""
+    at: float = Field(default_factory=time.time)  # unix time
+    reads: Literal["", "step", "turn"] = ""  # when the agent gets a message sent meanwhile; empty: as said before
+
+
 class ErrorEvent(BaseModel):
     type: Literal["error"] = "error"
     message: str
@@ -895,6 +910,7 @@ RunEvent = Annotated[
         CompactionEvent,
         ResultEvent,
         NoticesReadEvent,
+        PhaseEvent,
         ErrorEvent,
     ],
     Field(discriminator="type"),

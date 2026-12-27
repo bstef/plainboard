@@ -12,7 +12,7 @@ import { Markdown } from "../../components/Markdown";
 import { PendingFile } from "../../components/PendingFile";
 import { useMentionPicker, useReadMentionsOf } from "../../components/Mentions";
 import { AgentSquare, ChatPanelToggle, SwitchTrack, IconButton, Select, Spinner } from "../../components/ui";
-import { formatCost, formatTokens } from "../../lib/format";
+import { formatCost, formatDateTime, formatTokens } from "../../lib/format";
 import { sendsOnEnter, useAutoGrow, useDismiss, useInView, useStored } from "../../lib/hooks";
 import { useNow } from "../../lib/time";
 import { seedChat, useChatSeed, useDraft, useDraftFiles } from "../../lib/drafts";
@@ -23,6 +23,7 @@ import { LimitsRing } from "./LimitsRing";
 import { ResetMemoryDialog } from "./ResetMemoryDialog";
 import { CHAT_ROW, Head, MessageItem, usePeople, writtenParts } from "./MessageItem";
 import { movedFrom, takePlace, toEndOf, type Place } from "./readingPlace";
+import { phaseText, useSettledPhase } from "./runPhase";
 import { StoppingAgents } from "./StoppingAgents";
 import { dragsFiles, droppedFiles } from "../../lib/drag";
 
@@ -85,6 +86,8 @@ export function ChatPanel({
 
   const activeRuns = (runs.data ?? []).filter((r) => r.agent_id === agentId && (r.status === "queued" || r.status === "running"));
   const running = activeRuns.find((r) => r.status === "running");
+  const { shown: phase, reads } = useSettledPhase(running);
+  const doing = phase && phaseText(t, phase);
   const queued = activeRuns.filter((r) => r.status === "queued" && r.trigger === "chat");
   const messages = conversation.data?.messages ?? [];
   const streaming = useStreamingText(agentId, messages);
@@ -139,6 +142,7 @@ export function ChatPanel({
   );
   // Why its turn has not started yet, when the app knows more than "waiting".
   const waitingText = agent?.waits_for ? t(`chat.waits.${agent.waits_for}`, { name: agent.name }) : t("chat.waiting", { name: agent?.name ?? "" });
+  const unreadText = running && reads === "step" ? t("chat.readsAfterStep") : waitingText;
   // Works only until the agent's turn starts; if it just did, the refreshed list shows the message as sent.
   const deleteWaiting = (runId: number, part?: number) =>
     api
@@ -156,7 +160,7 @@ export function ChatPanel({
           avatar={p.author ? <Avatar name={p.author} person={people.get(p.author.toLowerCase())} /> : undefined}
         >
           <span className="mk mk-plan self-center" />
-          <span className="min-w-0 flex-1 truncate text-fg-3">{r.read_at ? t("chat.readWaiting", { name: agent?.name ?? "" }) : waitingText}</span>
+          <span className="min-w-0 flex-1 truncate text-fg-3">{r.read_at ? t("chat.readWaiting", { name: agent?.name ?? "" }) : unreadText}</span>
           {!r.read_at && (
             <IconButton label={t("chat.deleteWaiting")} onClick={() => deleteWaiting(r.id, p.id)} className="-my-1 self-center">
               <Trash2 className="size-4" />
@@ -465,14 +469,17 @@ export function ChatPanel({
             ? running && copying
               ? t("chat.copying", { name: agent.name, done: copying.done, total: copying.total })
               : running
-                ? t("chat.working", { name: agent.name })
+                ? doing
+                  ? `${agent.name}: ${doing}`
+                  : t("chat.working", { name: agent.name })
                 : waitingText
             : agent.running_jobs > 0
               ? t("chat.jobsRunning", { count: agent.running_jobs })
               : undefined
         }
-        statusTitle={activeRuns.length === 0 ? agent.job_commands.join("\n") : undefined}
-        runningSince={running ? (running.started_at ?? running.created_at) : undefined}
+        statusTitle={activeRuns.length === 0 ? agent.job_commands.join("\n") : running?.started_at && doing ? t("chat.turnSince", { time: formatDateTime(running.started_at) }) : undefined}
+        runningSince={running ? (doing && !copying ? phase.since : (running.started_at ?? running.created_at)) : undefined}
+        readsAfterStep={reads === "step"}
         files={files}
         onFilesChange={setFiles}
         arrived={arrived}
@@ -656,6 +663,7 @@ function Composer({
   status,
   statusTitle,
   runningSince,
+  readsAfterStep,
   files,
   onFilesChange,
   arrived,
@@ -671,6 +679,8 @@ function Composer({
   status?: string;
   statusTitle?: string;
   runningSince?: string;
+  /** The working agent reads a message after its current step, not after its whole turn. */
+  readsAfterStep: boolean;
   files: File[];
   onFilesChange: (files: File[]) => void;
   /** Keys of sent messages the chat shows. */
@@ -696,6 +706,7 @@ function Composer({
     area.current?.focus();
   }, [seed]);
   const picker = useRef<HTMLInputElement>(null);
+  const queuedText = readsAfterStep ? t("chat.queuedStep") : t("chat.queued");
 
   useAutoGrow(area, text);
 
@@ -840,7 +851,7 @@ function Composer({
           onSelect={mention.track}
           onKeyDown={onKey}
           onPaste={onPaste}
-          placeholder={disabled ? t("chat.agentDisabled") : runningId ? t("chat.queued") : t("chat.placeholder", { name: agentName })}
+          placeholder={disabled ? t("chat.agentDisabled") : runningId ? queuedText : t("chat.placeholder", { name: agentName })}
           aria-label={t("chat.placeholder", { name: agentName })}
           className="scroll-thin max-h-[200px] min-h-8 min-w-0 flex-1 resize-none bg-transparent placeholder:truncate px-1.5 py-1.5 outline-none touch:min-h-11 touch:py-2.5"
         />
@@ -864,8 +875,8 @@ function Composer({
         <button
           onClick={send}
           disabled={(!text.trim() && !files.length) || disabled || sending}
-          aria-label={runningId ? t("chat.queued") : t("chat.send")}
-          title={runningId ? t("chat.queued") : undefined}
+          aria-label={runningId ? queuedText : t("chat.send")}
+          title={runningId ? queuedText : undefined}
           data-part="send"
           className="plate flex size-8 shrink-0 items-center justify-center rounded-sm transition-colors hover:bg-fg-2 disabled:bg-line disabled:text-fg-3 touch:size-11"
         >

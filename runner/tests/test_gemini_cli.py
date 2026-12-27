@@ -45,6 +45,7 @@ def test_stream_json_becomes_run_events():
     ]
     events = [e for line in lines for e in mapper.map(line)]
     kinds = [e.type for e in events]
+    assert kinds.pop(0) == "phase" and events.pop(0).phase == "model"  # it is up and sends the prompt
     assert kinds == ["text_delta", "text_delta", "assistant_text", "tool_use", "tool_result", "tool_use", "tool_result", "text_delta", "assistant_text"]
     assert mapper.session_id == "s-1" and events[2].text == "Let me look."
     assert events[3].name == "Bash" and events[3].input == {"command": "ls"} and events[4].content == "a.txt"

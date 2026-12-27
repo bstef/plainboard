@@ -445,6 +445,16 @@ export interface ChatPart {
   key?: string | null;
 }
 
+/** What a running turn does or waits for. `name`: see the runner's PhaseEvent, plus step (`detail`: the tool), writing,
+ * runner and finish; empty: not known. `n` grows with each change. `reads`: when the agent gets a message sent meanwhile. */
+export interface RunPhase {
+  name: string;
+  detail: string;
+  since: string;
+  n: number;
+  reads: "" | "step" | "turn";
+}
+
 export interface Run {
   id: number;
   project_id: number;
@@ -478,6 +488,7 @@ export interface Run {
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
+  phase: RunPhase | null;
 }
 
 export interface Note {

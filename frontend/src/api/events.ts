@@ -1,7 +1,7 @@
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useSyncExternalStore } from "react";
 import { qk } from "./queries";
-import type { Agent, Conversation, Idea, IdeaChange, IdeasData, IdeaTopic, Message } from "./types";
+import type { Agent, Conversation, Idea, IdeaChange, IdeasData, IdeaTopic, Message, Run, RunPhase } from "./types";
 
 // --- streaming text store (live deltas per agent, not persisted) -----------------------------
 
@@ -65,6 +65,28 @@ export function useStreamingText(agentId: number, messages: Message[]): string {
   if (!stream) return "";
   const { text, stored } = stream;
   return stored && messages.some((m) => m.id === stored.id) ? text.slice(stored.length) : text;
+}
+
+// --- what running turns do or wait for (live; the list of runs has it as of when it was read) ----
+
+let phases: Record<number, { run: number; phase: RunPhase }> = {}; // by agent
+const phaseListeners = new Set<() => void>();
+
+function setPhase(agentId: number, run: number, phase: RunPhase) {
+  phases = { ...phases, [agentId]: { run, phase } };
+  phaseListeners.forEach((l) => l());
+}
+
+function subscribePhases(listener: () => void) {
+  phaseListeners.add(listener);
+  return () => phaseListeners.delete(listener);
+}
+
+/** The later of what was heard live and what the list of runs says. */
+export function useRunPhase(run: Run | undefined): RunPhase | null {
+  const live = useSyncExternalStore(subscribePhases, () => (run ? phases[run.agent_id] : undefined));
+  if (!run) return null;
+  return live?.run === run.id && live.phase.n > (run.phase?.n ?? -1) ? live.phase : run.phase;
 }
 
 // --- attachments being copied to the project's external runner (live, not persisted) --------
@@ -283,6 +305,10 @@ function handle(qc: QueryClient, pid: number, event: ServerEvent) {
       } else invalidateSoon(qc, qk.agents(pid));
       break;
     case "run":
+      if (type === "run.phase") {
+        setPhase(data.agent_id, data.id, data.phase);
+        break;
+      }
       invalidateSoon(qc, qk.runs(pid));
       invalidateSoon(qc, qk.flow(pid));
       if (type === "run.upserted" && data.status !== "running" && data.status !== "queued") streamStore.end(data.agent_id);

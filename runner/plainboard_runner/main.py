@@ -17,10 +17,11 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import Response, StreamingResponse
-from plainboard_protocol import ACCOUNT_KEY_PATTERN, DEFAULT_ACCOUNT, BranchRef, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CommitRef, CompletionResult, CompletionSpec, Credentials, DeleteSpec, ErrorEvent, FolderMoves, NoticesReadEvent, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, JobPort, JobTiming, JobSpec, JobState, LeftoverResult, LeftoverSpec, LimitsEvent, MachineUsage, ProjectFiles, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, files_digest, PullRequestCheck, PullRequestRef, PullRequestState, RepoSpec, RerunRef, RunSpec, SessionsDelete, SkillFetch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamRef, UpstreamState
+from plainboard_protocol import ACCOUNT_KEY_PATTERN, DEFAULT_ACCOUNT, BranchRef, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CommitRef, CompletionResult, CompletionSpec, Credentials, DeleteSpec, ErrorEvent, FolderMoves, PhaseEvent, NoticesReadEvent, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, JobPort, JobTiming, JobSpec, JobState, LeftoverResult, LeftoverSpec, LimitsEvent, MachineUsage, ProjectFiles, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, files_digest, PullRequestCheck, PullRequestRef, PullRequestState, RepoSpec, RerunRef, RunSpec, SessionsDelete, SkillFetch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamRef, UpstreamState
 from plainboard_protocol.builds import BuildDescription, BuildPackSpec, BuildPlace, MirrorJobEnd, MirrorJobLength, MirrorJobSpec
 from pydantic import BaseModel, Field
 
+from . import apt_queue
 from . import build_command
 from . import build_source
 from . import cleanup
@@ -62,6 +63,7 @@ async def lifespan(_app: FastAPI):
         build_command.install()
     except OSError:
         log.warning("Could not put %s on the agents' PATH", build_command.NAME, exc_info=True)
+    await asyncio.to_thread(apt_queue.install)
     _background.add(asyncio.create_task(usage.keep_measured()))
     _background.add(asyncio.create_task(usage.keep_sampling()))
     _background.add(asyncio.create_task(codex_cli.keep_current()))  # a newer Codex CLI, for new models
@@ -274,11 +276,22 @@ def _builds_env(env: dict[str, str]) -> dict[str, str]:
 async def _execute(spec: RunSpec, queue: asyncio.Queue[str | None]) -> None:
     bridge: ToolBridge | None = None
     spec = spec.model_copy(update={"env": {**spec.env, "PLAINBOARD_RUN": spec.run_id}})  # what it leaves running is found by it (leftovers.py)
+
+    async def say(phase: str, detail: str = "", reads: str = "") -> None:
+        if spec.phases:
+            await queue.put(PhaseEvent(phase=phase, detail=detail, reads=reads).model_dump_json())  # type: ignore[arg-type]
+
     try:
         provider = get_provider(spec.provider)
+        if spec.phases:
+            await say("prepare", reads="step" if provider.reads_between_steps else "turn")
         if spec.toolset != "read":
-            await deletions.starting(resolve_workspace(spec.workspace))
-        workspace, problems = await prepare_workspace(spec.workspace, spec.credentials)
+            folder = resolve_workspace(spec.workspace)
+            if deletions.deletes_in(folder):
+                await say("cleanup")
+            await deletions.starting(folder)
+        workspace, problems = await prepare_workspace(spec.workspace, spec.credentials, say)
+        await say("prepare")
         bridge = ToolBridge(spec.bridge, workspace)
         spec = spec.model_copy(update={"env": _builds_env(spec.env)})
         await _snapshot(spec, workspace)
@@ -287,7 +300,11 @@ async def _execute(spec: RunSpec, queue: asyncio.Queue[str | None]) -> None:
         if problems:  # tell the agent instead of failing the whole run
             notice = "\n".join(f"- {p}" for p in problems)
             spec = spec.model_copy(update={"prompt": f"[Workspace notice]\n{notice}\n\n{spec.prompt}"})
+        await say("start")
         async for event in provider.run(spec, bridge):
+            if event.type == "phase":
+                await say(event.phase, provider.answers_from(spec) if event.phase == "model" else event.detail)
+                continue
             await queue.put(event.model_dump_json())
             if keys := notices.read(spec.run_id):  # what the agent got after the step this event ended
                 await queue.put(NoticesReadEvent(keys=keys).model_dump_json())

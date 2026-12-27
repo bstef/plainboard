@@ -8,9 +8,10 @@ from typing import Annotated, Any, Literal
 
 from plainboard_protocol import LimitWindow
 from plainboard_protocol.builds import BuilderLimits
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, PlainSerializer, model_validator
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, PlainSerializer, computed_field, model_validator
 
 from .models import ProjectRole
+from .services import run_phase
 
 
 def _iso_utc(value: datetime | None) -> str | None:
@@ -1613,6 +1614,12 @@ class RunOut(ORM):
     finished_at: UTCDateTime | None
     stop_requested_at: UTCDateTime | None = None
     read_at: UTCDateTime | None = None  # a waiting chat message: when its busy agent read it
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def phase(self) -> dict[str, Any] | None:
+        """What a running turn does or waits for (services/run_phase.py)."""
+        return run_phase.of(self.id) if self.status == "running" else None
 
 
 # --- notes / schedules / mcp ----------------------------------------------------------------

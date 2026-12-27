@@ -89,6 +89,9 @@ the tickets, creates the agents it needs, hands out the work and reports back.
   have to look at something.
 - **Talk to anyone.** Every agent has its own chat; the **Chat** view lists them all. You can stop an
   agent from its chat.
+- **See what an agent is waiting for.** Above the message field stands what a working agent does or
+  waits for, and for how long: its repositories being updated, the project's setup script, an answer
+  from the model, a command. A message you send meanwhile says when the agent reads it.
 - **Keep an eye on the quota.** The ring under the message field shows how full each subscription
   is.
 
