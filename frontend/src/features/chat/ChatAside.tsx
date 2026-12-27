@@ -6,7 +6,7 @@ import type { Agent } from "../../api/types";
 import { AgentSquare } from "../../components/ui";
 import { timeAgo } from "../../lib/format";
 import { useSince } from "../../lib/time";
-import { ticketsForUser } from "../board/forUser";
+import { ticketsForUser, waitsFor } from "../board/forUser";
 import { OptionalNote } from "../board/ForYou";
 import { useShell } from "../layout/shell-context";
 import { LimitsList } from "./LimitsRing";
@@ -45,7 +45,7 @@ export function ChatAside({ agent }: { agent: Agent }) {
                 <span className="mr-1.5 font-normal text-fg-3">#{task.number}</span>
                 {task.title}
               </span>
-              <span className="line-clamp-3 text-fg-2">{n < waiting.length ? task.user_action || t("decision.title") : <OptionalNote task={task} />}</span>
+              <span className="line-clamp-3 text-fg-2">{n < waiting.length ? waitsFor(task, t) : <OptionalNote task={task} />}</span>
             </span>
           </button>
         ))}
