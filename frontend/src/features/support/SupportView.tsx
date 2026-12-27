@@ -4,7 +4,7 @@ import { ChevronLeft, Headset, KeyRound, Plus, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
-import { qk, useMeta, useSupportAgents, useSupportRequests } from "../../api/queries";
+import { qk, useMeta, useSupportAgents, useSupportReadAlong, useSupportRequests } from "../../api/queries";
 import type { SupportAgent, SupportPermissions, SupportRequest } from "../../api/types";
 import { CodeBlock, CopyButton } from "../../components/Markdown";
 import { categoryLabel } from "../../components/QuestionCheck";
@@ -456,6 +456,10 @@ def read(conversation, message, answer=True):
         out.append((r["answer"], r["reply_to"]))
     return out
 
+def forget(message_id):
+    """Deletes a message for good, by the id it was sent with."""
+    requests.delete(f"{URL}/messages/{message_id}", headers=HEADERS)
+
 # e.g. in a Discord bot: read every message along (a thread is a conversation of its own)
 # and reply to the message the answer refers to
 # @client.event
@@ -465,7 +469,11 @@ def read(conversation, message, answer=True):
 #            "at": message.created_at.isoformat(), "text": message.content}
 #     for text, reply_to in await asyncio.to_thread(read, f"discord-{message.channel.id}", msg, not own):
 #         target = await message.channel.fetch_message(int(reply_to)) if reply_to else message
-#         await target.reply(text)`;
+#         await target.reply(text)
+# when a message is deleted in Discord, delete it here too
+# @client.event
+# async def on_raw_message_delete(event):
+#     await asyncio.to_thread(forget, event.message_id)`;
 
   return (
     <>
@@ -616,8 +624,50 @@ function Requests({ agent, path }: { agent: SupportAgent; path: string }) {
           {t("docs.usage.more")}
         </Button>
       )}
+      <ReadAlong agent={agent} onDelete={setDeleting} />
       {deleting && <DeleteTalk talk={deleting} path={path} onClose={() => setDeleting(null)} />}
     </>
+  );
+}
+
+/** Conversations without any question: only their size is known here, not their text. */
+function ReadAlong({ agent, onDelete }: { agent: SupportAgent; onDelete: (talk: Talk) => void }) {
+  const { t } = useTranslation();
+  const { project } = useShell();
+  const list = useSupportReadAlong(project.id, agent.id);
+  // A message that came in between two pages moves the others on: none is shown twice.
+  const items = [...new Map(list.data?.pages.flat().map((c) => [c.conversation, c])).values()];
+  if (!items.length) return <ErrorText error={list.error} />;
+  return (
+    <section className="space-y-3">
+      <h3 className="caps rule-b pt-2 pb-1.5">{t("support.readAlong")}</h3>
+      <p className="text-fg-2">{t("support.readAlongHint")}</p>
+      <ErrorText error={list.error} />
+      <ul className="rule-t">
+        {items.map((c) => (
+          <li key={c.conversation} data-part="support-read-along" className="flex items-center gap-2 border-b border-line py-1.5">
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-semibold" title={c.conversation}>
+                {c.conversation}
+              </p>
+              <p className="text-fg-3">
+                {[t("support.messageCount", { count: c.messages }), c.files > 0 && t("support.fileCount", { count: c.files }), t("support.lastMessage", { when: timeAgo(c.last_message_at) })]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+            </div>
+            <IconButton label={t("support.deleteConversation")} onClick={() => onDelete({ key: c.conversation, conversation: c.conversation, requests: [] })}>
+              <Trash2 className="size-3.5" />
+            </IconButton>
+          </li>
+        ))}
+      </ul>
+      {list.hasNextPage && (
+        <Button loading={list.isFetchingNextPage} onClick={() => list.fetchNextPage()}>
+          {t("docs.usage.more")}
+        </Button>
+      )}
+    </section>
   );
 }
 
