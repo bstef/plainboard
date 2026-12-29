@@ -17,6 +17,13 @@ export function formatBytes(n: number): string {
   return `${n} B`;
 }
 
+/** A position in a recording: 0:07, 12:30, 1:02:03. */
+export function playTime(seconds: number): string {
+  const s = Math.floor(seconds);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}` : `${Math.floor(s / 60)}:${pad(s % 60)}`;
+}
+
 const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
 
 export function timeAgo(iso: string | null | undefined): string {

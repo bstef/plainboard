@@ -743,6 +743,13 @@
     "recordedBy": "(recorded by {{name}})",
     "withdrawn": "Withdrawn"
   },
+  "audio": {
+    "play": "Play {{name}}",
+    "pause": "Pause {{name}}",
+    "position": "Position in {{name}}",
+    "download": "Download {{name}}",
+    "failed": "This browser cannot play this file."
+  },
   "lightbox": {
     "position": "{{current}} of {{total}}",
     "previous": "Previous",

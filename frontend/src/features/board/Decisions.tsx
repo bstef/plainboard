@@ -7,11 +7,12 @@ import { ApiError, api } from "../../api/client";
 import { qk } from "../../api/queries";
 import type { Attachment, Decision } from "../../api/types";
 import { VideoThumb } from "../../components/VideoThumb";
-import { isImageFile, isMediaFile, isVideoFile, thumbSrc } from "../../lib/media";
+import { isAudioFile, isImageFile, isMediaFile, isVideoFile, thumbSrc } from "../../lib/media";
 import { useDraft } from "../../lib/drafts";
 import { exactTime } from "../../lib/format";
 import { useNow } from "../../lib/time";
 import { AttachmentLink } from "../../components/AttachmentLink";
+import { AudioAttachment } from "../../components/AudioPlayer";
 import { Markdown, TicketText } from "../../components/Markdown";
 import { Button, ErrorText, Textarea } from "../../components/ui";
 import { useShell } from "../layout/shell-context";
@@ -36,6 +37,8 @@ function Thumbs({ ids, attachments, onView, small }: { ids: number[]; attachment
           <button key={a.id} type="button" onClick={() => onView(a.id)} title={a.filename} className={clsx("cursor-zoom-in overflow-hidden rounded-sm ring-1 ring-line", box)}>
             {isVideoFile(a) ? <VideoThumb src={`/api/attachments/${a.id}`} /> : <img src={thumbSrc(a.id, small ? 200 : 400)} alt={a.filename} loading="lazy" decoding="async" className="size-full object-cover" />}
           </button>
+        ) : isAudioFile(a) ? (
+          <AudioAttachment key={a.id} file={a} className="col-span-full w-full rounded-sm px-2 py-1.5 ring-1 ring-line" />
         ) : (
           <AttachmentLink
             key={a.id}

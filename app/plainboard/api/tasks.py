@@ -228,7 +228,7 @@ async def download(attachment_id: int, session: Session, inline: bool = True, w:
         raise ServiceError(board_service.purged_text(attachment), 410)
     if not path.exists():
         raise NotFound("File missing on disk")
-    # Inline only what is passive by its content (pictures, PDF, plain text); never a page or an SVG on this origin.
+    # Inline only what is passive by its content (pictures, sound, videos, PDF, plain text); never a page or an SVG on this origin.
     shown = board_service.inline_type(path, attachment.filename) if inline else None
     headers = {"X-Content-Type-Options": "nosniff"}
     if w is not None and shown and (small := await asyncio.to_thread(thumbnail_service.preview, path, attachment.storage_name, shown, w)):

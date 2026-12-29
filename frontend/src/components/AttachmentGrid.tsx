@@ -4,8 +4,9 @@ import { memo, useRef, useState, type DragEvent } from "react";
 import { useTranslation } from "react-i18next";
 import type { Attachment } from "../api/types";
 import { chatTime, formatBytes, formatDateTime } from "../lib/format";
-import { isMediaFile, isVideoFile, thumbSrc } from "../lib/media";
+import { isAudioFile, isMediaFile, isVideoFile, thumbSrc } from "../lib/media";
 import { AttachmentLink } from "./AttachmentLink";
+import { AudioAttachment } from "./AudioPlayer";
 import { Badge, Button, IconButton } from "./ui";
 import { VideoThumb } from "./VideoThumb";
 import { dragsFiles, droppedFiles } from "../lib/drag";
@@ -93,6 +94,8 @@ export const AttachmentGrid = memo(function AttachmentGrid({
                   <button type="button" onClick={() => onView(a.id)} className="block h-24 w-full cursor-zoom-in">
                     {isVideoFile(a) ? <VideoThumb src={`/api/attachments/${a.id}`} /> : <img src={thumbSrc(a.id, 400)} alt={a.filename} loading="lazy" decoding="async" className="h-24 w-full object-cover" />}
                   </button>
+                ) : isAudioFile(a) ? (
+                  <AudioAttachment file={a} tile className={clsx("bg-sunk", reviewIds?.has(a.id) && "pt-6")} />
                 ) : (
                   <AttachmentLink file={a} className="flex h-24 w-full items-center justify-center bg-sunk">
                     <FileText className="size-8 text-line-2" />
@@ -103,7 +106,7 @@ export const AttachmentGrid = memo(function AttachmentGrid({
                     {a.filename} · {formatBytes(a.size)}
                   </span>
                 ) : (
-                  <AttachmentLink file={a} className="block w-full truncate px-2 py-1">
+                  <AttachmentLink file={a} title={isAudioFile(a) ? t("audio.download", { name: a.filename }) : undefined} className="block w-full truncate px-2 py-1">
                     {a.filename} <span className="text-fg-3" title={formatDateTime(a.created_at)}>
                       · {formatBytes(a.size)} · {chatTime(a.created_at)}
                     </span>

@@ -7,7 +7,8 @@ import { AppWindow, Check, Copy } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useShell } from "../features/layout/shell-context";
 import { browserAddress } from "../lib/preview";
-import { isVideoName, previewSrc } from "../lib/media";
+import { attachmentId, isAudioName, isVideoName, previewSrc } from "../lib/media";
+import { AudioPlayer } from "./AudioPlayer";
 import { Lightbox } from "./Lightbox";
 import { VideoThumb } from "./VideoThumb";
 import { linkMentions, MentionChip, usePeopleMap } from "./Mentions";
@@ -135,6 +136,19 @@ export function TicketText({ text, linkClassName }: { text: string; linkClassNam
   );
 }
 
+/** A sound file in Markdown: an attachment of this PlainBoard, or a file elsewhere written as a picture. */
+function MdAudio({ src, name }: { src: string; name: string }) {
+  const id = attachmentId(src);
+  return (
+    <AudioPlayer
+      src={id ? `/api/attachments/${id}` : src}
+      download={id ? `/api/attachments/${id}?inline=false` : src}
+      name={name || src}
+      className="my-1 max-w-md rounded-sm bg-bg px-2 py-1.5 ring-1 ring-line-2 ring-inset"
+    />
+  );
+}
+
 function ZoomableImage({ src, alt }: { src: string; alt: string }) {
   const [open, setOpen] = useState(false);
   const video = isVideoName(src) || isVideoName(alt);
@@ -255,6 +269,9 @@ function MdLink({ node: _node, ...props }: ComponentProps<"a"> & { node?: unknow
   if (ticket) return <TicketLink number={Number(ticket[1])}>{props.children}</TicketLink>;
   const person = people.get(props.href?.match(/^#mention-(.+)$/)?.[1] ?? "");
   if (person) return <MentionChip person={person} />;
+  // An attachment's address has no file name: the link's text tells that it is sound.
+  const label = _node ? hastText(_node as Parameters<typeof hastText>[0]) : "";
+  if (props.href && attachmentId(props.href) && isAudioName(label.trim())) return <MdAudio src={props.href} name={label.trim()} />;
   const link = <a {...props} target="_blank" rel="noreferrer" />;
   const address = browserAddress(props.href);
   return address ? <PreviewLink address={address}>{link}</PreviewLink> : link;
@@ -262,7 +279,10 @@ function MdLink({ node: _node, ...props }: ComponentProps<"a"> & { node?: unknow
 
 const MD_COMPONENTS: Components = {
   a: MdLink,
-  img: ({ src, alt }) => (typeof src === "string" ? <ZoomableImage src={src} alt={alt ?? ""} /> : null),
+  img: ({ src, alt }) => {
+    if (typeof src !== "string") return null;
+    return isAudioName(src) || isAudioName(alt ?? "") ? <MdAudio src={src} name={alt ?? ""} /> : <ZoomableImage src={src} alt={alt ?? ""} />;
+  },
   pre: ({ node, children }) => {
     const text = (node ? hastText(node) : "").replace(/\r?\n$/, "");
     const block = <CodeBlock text={text}>{children}</CodeBlock>;
