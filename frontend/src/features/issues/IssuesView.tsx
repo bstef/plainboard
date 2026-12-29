@@ -24,6 +24,8 @@ import { api } from "../../api/client";
 import { qk, useCollab, useIssueCount, useIssueLinks, useIssueSources } from "../../api/queries";
 import type { Attachment, Issue, IssueDetail, IssueFilter, IssuePage, IssuePull, Task } from "../../api/types";
 import { AttachmentLink } from "../../components/AttachmentLink";
+import { AudioAttachment } from "../../components/AudioPlayer";
+import { isAudioFile } from "../../lib/media";
 import { Markdown } from "../../components/Markdown";
 import { Badge, Button, ChatPanelToggle, EmptyState, ErrorText, Field, Input, Segmented, Select, Spinner, Textarea } from "../../components/ui";
 import { useDraft } from "../../lib/drafts";
@@ -586,11 +588,17 @@ function Files({ files }: { files: Attachment[] }) {
     <ul aria-label={t("issues.attachments")} className="divide-y divide-line rounded-sm ring-1 ring-line">
       {files.map((f) => (
         <li key={f.id} className="flex items-center gap-2 px-3 py-2">
-          <Paperclip className="size-3.5 shrink-0 text-fg-3" />
-          <AttachmentLink file={f} className="min-w-0 flex-1 truncate hover:underline">
-            {f.filename}
-          </AttachmentLink>
-          <span className="shrink-0 text-fg-3 tabular-nums">{formatBytes(f.size)}</span>
+          {isAudioFile(f) ? (
+            <AudioAttachment file={f} className="flex-1" />
+          ) : (
+            <>
+              <Paperclip className="size-3.5 shrink-0 text-fg-3" />
+              <AttachmentLink file={f} className="min-w-0 flex-1 truncate hover:underline">
+                {f.filename}
+              </AttachmentLink>
+              <span className="shrink-0 text-fg-3 tabular-nums">{formatBytes(f.size)}</span>
+            </>
+          )}
         </li>
       ))}
     </ul>

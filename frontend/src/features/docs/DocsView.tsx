@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   CircleAlert,
   Copy,
+  Download,
   ExternalLink,
   FileText,
   Globe,
@@ -24,7 +25,8 @@ import type { DocPageItem, DocSite } from "../../api/types";
 import { Button, ChatPanelToggle, EmptyState, ErrorText, Field, IconButton, Input, Modal, Spinner, Textarea } from "../../components/ui";
 import { formatBytes, timeAgo } from "../../lib/format";
 import { useStored } from "../../lib/hooks";
-import { thumbSrc } from "../../lib/media";
+import { isAudioFile, thumbSrc } from "../../lib/media";
+import { AudioAttachment } from "../../components/AudioPlayer";
 import { useShell } from "../layout/shell-context";
 import { DocMarkdown } from "./DocMarkdown";
 import { languageLabel, PageEditor } from "./PageEditor";
@@ -673,9 +675,15 @@ function FilesTab({ site }: { site: DocSite }) {
               const ref = `${image ? "!" : ""}[${f.filename}](doc-file:${f.id})`;
               return (
                 <li key={f.id} className="group/file flex flex-col overflow-hidden rounded-sm ring-1 ring-line ring-inset">
-                  <a href={`/api/attachments/${f.id}`} target="_blank" rel="noreferrer" className="flex aspect-[4/3] items-center justify-center bg-sunk">
-                    {image ? <img src={thumbSrc(f.id, 400)} alt={f.filename} loading="lazy" decoding="async" className="size-full object-cover" /> : <FileText className="size-8 text-fg-3" />}
-                  </a>
+                  {isAudioFile(f) ? (
+                    <span className="flex aspect-[4/3] flex-col justify-center bg-sunk">
+                      <AudioAttachment file={f} tile />
+                    </span>
+                  ) : (
+                    <a href={`/api/attachments/${f.id}`} target="_blank" rel="noreferrer" className="flex aspect-[4/3] items-center justify-center bg-sunk">
+                      {image ? <img src={thumbSrc(f.id, 400)} alt={f.filename} loading="lazy" decoding="async" className="size-full object-cover" /> : <FileText className="size-8 text-fg-3" />}
+                    </a>
+                  )}
                   <div className="flex items-center gap-1 px-2 py-1.5">
                     <span className="min-w-0 flex-1">
                       <span className="block truncate font-medium" title={f.filename}>
@@ -683,6 +691,11 @@ function FilesTab({ site }: { site: DocSite }) {
                       </span>
                       <span className="block text-fg-3">{formatBytes(f.size)}</span>
                     </span>
+                    {isAudioFile(f) && (
+                      <IconButton label={t("audio.download", { name: f.filename })} onClick={() => window.location.assign(`/api/attachments/${f.id}?inline=false`)}>
+                        <Download className="size-4" />
+                      </IconButton>
+                    )}
                     <IconButton
                       label={copied === f.id ? t("common.copied") : t("docs.files.copyRef")}
                       onClick={async () => {

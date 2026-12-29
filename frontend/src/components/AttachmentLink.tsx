@@ -3,6 +3,7 @@ import { Download } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
+import { isAudioFile } from "../lib/media";
 import { isMarkdownFile, isTextFile, looksBinary, MAX_TEXT_BYTES } from "../lib/textFiles";
 import { CodeBlock, Markdown } from "./Markdown";
 import { ErrorText, Modal, Spinner } from "./ui";
@@ -14,7 +15,8 @@ interface FileRef {
   size?: number;
 }
 
-/** Link to an attachment. Text files (Markdown rendered, the rest as plain text) open in the built-in viewer, everything else in the browser. */
+/** Link to an attachment. Text files (Markdown rendered, the rest as plain text) open in the built-in viewer, everything else in the browser.
+ * Sound is played by AudioPlayer: its link is the download. */
 export function AttachmentLink({
   file,
   download,
@@ -30,7 +32,7 @@ export function AttachmentLink({
 }) {
   const [viewing, setViewing] = useState(false);
   if (!isTextFile(file)) {
-    return download ? (
+    return download || isAudioFile(file) ? (
       <a href={`/api/attachments/${file.id}?inline=false`} title={title} className={className}>
         {children}
       </a>

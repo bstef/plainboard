@@ -7,8 +7,9 @@ import type { Agent, Message, Person } from "../../api/types";
 import { AttachmentLink } from "../../components/AttachmentLink";
 import { Avatar } from "../../components/Avatar";
 import { Lightbox } from "../../components/Lightbox";
+import { AudioAttachment } from "../../components/AudioPlayer";
 import { VideoThumb } from "../../components/VideoThumb";
-import { isMediaFile, isVideoFile, thumbSrc } from "../../lib/media";
+import { isAudioFile, isMediaFile, isVideoFile, thumbSrc } from "../../lib/media";
 import { Markdown, TicketText } from "../../components/Markdown";
 import { chatTime, formatDateTime, formatTokens } from "../../lib/format";
 import { CodeLine, useShowCode } from "./ToolCode";
@@ -270,7 +271,7 @@ function Note({
 function MessageFiles({ files }: { files: { id: number; filename: string; content_type: string; size?: number }[] }) {
   const [viewing, setViewing] = useState<number | null>(null);
   const images = files.filter(isMediaFile);
-  const others = files.filter((f) => !isMediaFile(f));
+  const others = files.filter((f) => !isMediaFile(f) && !isAudioFile(f));
   return (
     <div className="my-1 flex flex-wrap items-start gap-1.5">
       {images.map((f, i) => (
@@ -283,6 +284,9 @@ function MessageFiles({ files }: { files: { id: number; filename: string; conten
             <img src={thumbSrc(f.id, 800)} alt={f.filename} loading="lazy" decoding="async" className="h-40 max-w-full object-cover" />
           )}
         </button>
+      ))}
+      {files.filter(isAudioFile).map((f) => (
+        <AudioAttachment key={f.id} file={f} className="w-full max-w-md rounded-sm bg-bg px-2 py-1.5 ring-1 ring-line-2 ring-inset" />
       ))}
       {others.map((f) => (
         <AttachmentLink key={f.id} file={f} download className="flex max-w-full items-center gap-1.5 rounded-sm px-2 py-1 ring-1 ring-line-2 ring-inset hover:bg-sunk">

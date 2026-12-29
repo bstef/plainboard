@@ -61,6 +61,38 @@ def test_pb01_only_passive_attachments_are_shown_inline(client, project):
     assert client.get(f"/api/attachments/{ids['shot.png']}?inline=false").headers["content-disposition"].startswith("attachment")
 
 
+def test_sound_and_videos_are_told_by_their_content(client, project, tmp_path):
+    from plainboard.services.board import inline_type
+
+    ogg = b"OggS\0\x02" + b"\0" * 22
+    cases = [
+        ("a.mp3", b"ID3\x04\0", "audio/mpeg"),
+        ("a.mp3", b"\xff\xfb\x90\x64", "audio/mpeg"),
+        ("a.aac", b"\xff\xf1\x50\x80", "audio/aac"),
+        ("a.wav", b"RIFF\0\0\0\0WAVEfmt ", "audio/wav"),
+        ("a.flac", b"fLaC\0", "audio/flac"),
+        ("a.m4a", b"\0\0\0\x1cftypM4A ", "audio/mp4"),
+        ("a.ogg", ogg + b"\x01vorbis", "audio/ogg"),
+        ("a.opus", ogg + b"OpusHead", "audio/ogg"),
+        ("v.ogg", ogg + b"\x80theora", "video/ogg"),
+        ("v.ogv", ogg, "video/ogg"),
+        ("v.mp4", b"\0\0\0\x1cftypisom", "video/mp4"),
+        ("v.mov", b"\0\0\0\x14ftypqt  ", "video/quicktime"),
+        ("v.webm", b"\x1a\x45\xdf\xa3", "video/webm"),
+        ("fake.mp3", b"<html><script>alert(1)</script></html>", None),
+        ("utf16.txt", b"\xff\xfeh\0i\0", "text/plain; charset=utf-8"),
+        ("a.bin", b"\xff\xfb\x90\x64", None),
+    ]
+    for name, data, kind in cases:
+        (path := tmp_path / "file").write_bytes(data)
+        assert inline_type(path, name) == kind, (name, data)
+
+    task = client.post(f"/api/projects/{project['id']}/tasks", json={"title": "Files"}).json()
+    song = client.post(f"/api/tasks/{task['id']}/attachments", files=[("files", ("a.mp3", b"ID3" + b"x" * 97, "audio/mpeg"))]).json()[0]
+    part = client.get(f"/api/attachments/{song['id']}", headers={"Range": "bytes=10-19"})  # seeking
+    assert part.status_code == 206 and part.headers["content-range"] == "bytes 10-19/100" and len(part.content) == 10
+
+
 def test_pb02_previews_run_sandboxed_or_only_on_their_own_origin(client, project, monkeypatch):
     client.app_ref.state.preview_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=_site()))
     serve_preview(client, project["id"], 5173)

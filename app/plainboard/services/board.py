@@ -861,26 +861,48 @@ _SIGNATURES = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpe
 _TEXT_SUFFIXES = {".txt", ".log", ".md", ".markdown", ".csv", ".json", ".diff", ".patch"}  # shown as plain text, never as a page
 
 
+_OGG_SUFFIXES = {".ogv", ".ogg", ".oga", ".opus"}
+_OGG_PICTURES = (b"\x80theora", b"OVP80")  # how a video stream names itself in the file's first pages
+
+
+def _frame_audio(head: bytes, suffix: str) -> str | None:
+    """MP3 and AAC without a tag start with a frame, whose mark is too short to go by alone: the name must agree."""
+    if len(head) < 3 or head[0] != 0xFF:
+        return None
+    if suffix == ".mp3" and head[1] & 0xE6 == 0xE2 and head[2] >> 4 != 0xF:  # layer III, a bitrate that exists
+        return "audio/mpeg"
+    return "audio/aac" if suffix == ".aac" and head[1] & 0xF6 == 0xF0 else None
+
+
 def inline_type(path: Path, filename: str) -> str | None:
     """The type an attachment is shown inline as; None: it is downloaded only."""
     try:
         with path.open("rb") as fh:
-            head = fh.read(16)
+            head = fh.read(1024)
     except OSError:
         return None
+    suffix = Path(filename).suffix.lower()
     for signature, kind in _SIGNATURES:
         if head.startswith(signature):
             return kind
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "image/webp"
-    # Videos play through a <video> element, which runs no script: told by the container's first bytes.
+    # Sound and videos play through an <audio> or <video> element, which runs no script: told by the first bytes.
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
+    if head[:4] == b"fLaC":
+        return "audio/flac"
+    if head[:3] == b"ID3":
+        return "audio/mpeg"
+    if sound := _frame_audio(head, suffix):
+        return sound
     if head[:4] == b"\x1a\x45\xdf\xa3":  # Matroska / WebM
         return "video/webm"
     if head[4:8] == b"ftyp":  # ISO base media: mp4, m4v, mov
-        return "video/quicktime" if head[8:12] == b"qt  " else "video/mp4"
-    if head[:4] == b"OggS" and Path(filename).suffix.lower() in {".ogv", ".ogg"}:
-        return "video/ogg"
-    if Path(filename).suffix.lower() in _TEXT_SUFFIXES:
+        return {b"qt  ": "video/quicktime", b"M4A ": "audio/mp4", b"M4B ": "audio/mp4"}.get(head[8:12], "video/mp4")
+    if head[:4] == b"OggS" and suffix in _OGG_SUFFIXES:
+        return "video/ogg" if suffix == ".ogv" or any(mark in head for mark in _OGG_PICTURES) else "audio/ogg"
+    if suffix in _TEXT_SUFFIXES:
         return "text/plain; charset=utf-8"
     return None
 
