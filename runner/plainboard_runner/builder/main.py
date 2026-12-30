@@ -13,7 +13,7 @@ from fastapi.responses import Response
 from plainboard_protocol.builds import AGENT_FEATURE, BUILDER_ROLE, SHA, BuilderLimits, BuilderStatus, BuildHeads, BuildHeadsSpec, BuildsKnown, BuildSpec, BuildState
 from plainboard_protocol.tunnel import FLOW_FEATURE
 
-from .. import connect, updates
+from .. import connect, cores, updates
 from . import config
 from .docker import Docker, DockerError
 from .engine import Engine, Missing
@@ -27,6 +27,7 @@ MAX_READ = 4 * 1024 * 1024
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    cores.off()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     if not connect.APP_URL or not config.TOKEN:

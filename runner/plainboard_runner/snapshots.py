@@ -15,10 +15,13 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+from .builder.results import is_core_dump
 
 log = logging.getLogger(__name__)
 
@@ -71,18 +74,30 @@ def repos(workspace: Path) -> list[Path]:
     return found
 
 
+def _core_dump(path: Path, mode: int) -> bool:
+    """A crashed program's memory, with the secrets of its environment (cores.py)."""
+    if not stat.S_ISREG(mode):
+        return False
+    try:
+        with path.open("rb", buffering=0) as file:
+            return is_core_dump(file)
+    except OSError:
+        return False
+
+
 def _untracked(repo: Path, env: dict[str, str]) -> list[str]:
-    """Untracked files git does not ignore, within the caps (no embedded repositories)."""
+    """Untracked files git does not ignore, within the caps (no embedded repositories, no core dumps)."""
     picked: list[str] = []
     total = 0
     for name in _git(repo, "ls-files", "-z", "--others", "--exclude-standard", env=env).split("\0"):
         if not name or name.endswith("/"):
             continue
         try:
-            size = (repo / name).lstat().st_size
+            info = (repo / name).lstat()
         except OSError:
             continue
-        if size > FILE_CAP or total + size > UNTRACKED_CAP:
+        size = info.st_size
+        if size > FILE_CAP or total + size > UNTRACKED_CAP or _core_dump(repo / name, info.st_mode):
             continue
         total += size
         picked.append(name)

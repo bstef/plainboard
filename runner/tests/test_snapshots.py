@@ -116,3 +116,20 @@ def test_snapshot_refs_are_never_pushed(tmp_path):
     git(repo, "push", "-q", "--tags", "origin")
     assert git(remote, "for-each-ref", "refs/plainboard") == ""
     assert git(remote, "for-each-ref", "--format=%(refname)") == "refs/heads/main"
+
+
+def test_core_dumps_are_left_out_by_content_not_by_name(tmp_path):
+    repo = make_repo(tmp_path / "repo")
+    git(repo, "config", "core.excludesFile", "/dev/null")  # this machine's own rules may name core files
+    dump = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x04\x00\x3e\x00" + bytes(44)
+    for name in ("core.4711", "crash"):
+        (repo / name).write_bytes(dump)
+    (repo / "program").write_bytes(dump[:16] + b"\x03\x00" + dump[18:])
+    (repo / "core").mkdir()
+    for name in ("core/index.ts", "core.ts", "core.1"):
+        (repo / name).write_text("export {}\n")
+
+    commit = snapshots.take(repo, "dev", at(0))
+
+    files = set(git(repo, "ls-tree", "-r", "--name-only", commit).splitlines())
+    assert files == {".gitignore", "a.txt", "b.txt", "program", "core/index.ts", "core.ts", "core.1"}

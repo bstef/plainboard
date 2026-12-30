@@ -28,6 +28,7 @@ from . import cleanup
 from . import claude_cli, codex_cli, gemini_cli
 from . import config
 from . import connect
+from . import cores
 from . import deletions
 from . import errors
 from . import github
@@ -58,6 +59,7 @@ _background: set[asyncio.Task[None]] = set()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    cores.off()  # before anything is started: all of it inherits this
     signins.remove(signins.ROOT)  # private sign-in folders a former process left (killed mid-run): nothing uses them now
     try:
         build_command.install()

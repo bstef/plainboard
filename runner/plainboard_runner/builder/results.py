@@ -13,6 +13,12 @@ class TooLarge(Exception):
     pass
 
 
+def is_core_dump(file):
+    """By its content, an ELF file of the type core: the name says nothing. ``file``: open for reading bytes, at its start."""
+    head = file.read(18)
+    return head[:4] == b"\x7fELF" and head[16:18] == (b"\x00\x04" if head[5:6] == b"\x02" else b"\x04\x00")
+
+
 def plain(top, path, named=0):
     """Whether no folder on the way is a link, except the first ``named``, and nothing of it is git's."""
     parts = path.split("/")
@@ -93,6 +99,10 @@ def collect(top, patterns, target, most):
                     missing.append(f"{name} (not readable)")
                     continue
                 with source:
+                    if is_core_dump(source):
+                        missing.append(f"{name} (a core dump, which holds the build's secrets: not brought back)")
+                        continue
+                    source.seek(0)
                     info.size = os.fstat(source.fileno()).st_size
                     total += info.size
                     if total > most:
