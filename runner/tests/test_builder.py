@@ -727,6 +727,13 @@ async def test_result_files_come_in_one_archive_and_no_link_leads_out_of_the_bui
         assert tar.extractfile("target/app").read() == b"built\n"
     assert found == {"target/app": (0o100, ""), "target/deep/d": (0, ""), "target/link": (0o100, "app"), "target/out": (0o100, str(outside))}  # the link itself: the other side refuses it
 
+    dump = r"mkdir -p out; { printf '\177ELF\002\001\001'; head -c 9 /dev/zero; printf '\004\000'; head -c 46 /dev/zero; } > out/core.7; echo x > out/core.ts"
+    state = await bench.until(build := await bench.start(sha, dump, results=["out"]))
+    assert len(state.results_missing) == 1 and state.results_missing[0].startswith("out/core.7 (a core dump")
+    with tarfile.open(fileobj=io.BytesIO(bench.engine.read_results(build, 0, 1 << 20))) as tar:
+        assert tar.getnames() == ["out/core.ts"]
+    assert all(s["HostConfig"]["Ulimits"] == [{"Name": "core", "Soft": 0, "Hard": 0}] for s in bench.docker.specs)
+
     large = await bench.start(sha, "head -c 3000000 /dev/zero > big; exit 4", results=["big"], results_max_mb=2)
     state = await bench.until(large)
     assert state.exit_code == 4 and "larger than 2 MB" in state.results_error and state.results_bytes == 0

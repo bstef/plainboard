@@ -512,6 +512,7 @@ class Engine:
             "Memory": memory_mb * MB,
             "MemorySwap": memory_mb * MB,
             "PidsLimit": PIDS,
+            "Ulimits": [{"Name": "core", "Soft": 0, "Hard": 0}],  # as cores.py: a container inherits Docker's limits, not ours
             "CpuShares": 1024,
             "NetworkMode": self._network(project) if network else "none",
             "CapDrop": ["ALL"],
