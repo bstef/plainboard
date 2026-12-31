@@ -2,6 +2,7 @@ import { History, RotateCcw, Trash2 } from "lucide-react";
 import { useState, type ClipboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { api, errorMessage } from "../../api/client";
+import { useUpload } from "../../lib/upload";
 import { useIdeaVersions } from "../../api/queries";
 import type { Attachment, Idea, IdeaTopic } from "../../api/types";
 import { AttachmentGrid } from "../../components/AttachmentGrid";
@@ -57,11 +58,13 @@ export function IdeaDialog({ idea, topics, canWrite, onClose }: { idea: Idea; to
       setText(restored.text);
     }, false);
   // The idea's files change at once (no save); the board learns of it through the idea's live event.
-  const upload = (files: FileList | File[]) => {
+  const { progress, upload: uploadTo, cancel } = useUpload();
+  const [uploadError, setUploadError] = useState("");
+  const upload = async (files: File[]) => {
     if (!files.length) return;
-    const form = new FormData();
-    for (const file of Array.from(files)) form.append("files", file, file.name || "pasted.png");
-    return run(() => api.post(`${base}/attachments`, form), false);
+    setUploadError("");
+    const { error: failed } = await uploadTo(`${base}/attachments`, files);
+    if (failed) setUploadError(failed);
   };
   // Saved at once like a ticket's (#220); the board learns of it through the idea's live event.
   const saveCustomer = (body: CustomerBody) => run(() => api.patch(base, body), false);
@@ -136,7 +139,7 @@ export function IdeaDialog({ idea, topics, canWrite, onClose }: { idea: Idea; to
           </p>
         )}
         {(canWrite || attachments.length > 0) && (
-          <AttachmentGrid attachments={attachments} onUpload={upload} onView={setViewing} onRemove={removeFile} canWrite={canWrite} />
+          <AttachmentGrid attachments={attachments} onUpload={upload} uploading={progress} uploadError={uploadError} onCancelUpload={cancel} onView={setViewing} onRemove={removeFile} canWrite={canWrite} />
         )}
         <p className="text-fg-3">{t("ideas.edit.by", { author: idea.author || t("ideas.edit.someone"), when: timeAgo(idea.created_at) })}</p>
         <ErrorText error={error} />

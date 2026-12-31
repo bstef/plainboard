@@ -30,6 +30,7 @@ import { HandOverBar } from "./HandOverBar";
 import { Outbox } from "./outbox";
 import "./ideas.css";
 import { dragsFiles, droppedFiles } from "../../lib/drag";
+import { fileName, fittingFiles, uploadForm } from "../../lib/upload";
 
 const DRAG_TYPE = "application/x-plainboard-idea";
 const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -143,9 +144,16 @@ export function IdeasView({ focus }: { focus?: { id: number; n: number } }) {
   // The field is free again at once (#161): the input is queued and shown until the server has it; the AI reads
   // it in the background. Pasted or dropped files go with it: onto the idea it results in (new, added to or
   // merged into). Files alone become a new idea named after them.
+  const addFiles = (added: File[]) => {
+    const { files: fitting, error: refused } = fittingFiles(added);
+    if (fitting.length) setFiles((cur) => [...cur, ...fitting]);
+    setError(refused);
+  };
   const submit = () => {
     const value = text.trim();
     if (!value && !files.length) return;
+    const { error: refused } = fittingFiles(files);
+    if (refused) return setError(refused);
     void outbox.add(value, files);
     setText("");
     setFiles([]);
@@ -157,7 +165,7 @@ export function IdeasView({ focus }: { focus?: { id: number; n: number } }) {
     const pastedText = e.clipboardData.getData("text/plain");
     if (pasted.length && !pastedText) {
       e.preventDefault();
-      setFiles((cur) => [...cur, ...pasted]);
+      addFiles(pasted);
     }
     // The field takes IDEA_TEXT_MAX characters and cuts the rest of a paste: say so.
     const field = e.currentTarget;
@@ -216,7 +224,7 @@ export function IdeasView({ focus }: { focus?: { id: number; n: number } }) {
           ? (e) => {
               if (!dragsFiles(e)) return;
               e.preventDefault();
-              setFiles((cur) => [...cur, ...droppedFiles(e)]);
+              addFiles(droppedFiles(e));
               inputRef.current?.focus();
             }
           : undefined
@@ -396,8 +404,7 @@ export function IdeasView({ focus }: { focus?: { id: number; n: number } }) {
                     multiple
                     hidden
                     onChange={(e) => {
-                      const picked = Array.from(e.target.files ?? []);
-                      setFiles((cur) => [...cur, ...picked]);
+                      addFiles(Array.from(e.target.files ?? []));
                       e.target.value = "";
                     }}
                   />
@@ -439,7 +446,6 @@ export function IdeasView({ focus }: { focus?: { id: number; n: number } }) {
 
 /** The longest text of an idea, as the server takes it (schemas.IDEA_TEXT_MAX). */
 const IDEA_TEXT_MAX = 100_000;
-const fileName = (file: File) => file.name || "pasted.png";
 const closed = (idea: Idea) => idea.status !== "open" && idea.status !== "reading";
 
 // Per project, outside the view: leaving the page loses nothing still being sent.
@@ -452,7 +458,9 @@ function useOutbox(pid: number, qc: QueryClient): Outbox<File> {
       const form = new FormData();
       form.append("text", item.text);
       for (const file of item.files) form.append("files", file, fileName(file));
-      const idea = await api.post<Idea>(`/projects/${pid}/ideas/input`, form);
+      const path = `/projects/${pid}/ideas/input`;
+      const size = item.files.reduce((sum, f) => sum + f.size, 0);
+      const idea = item.files.length ? await uploadForm<Idea>(path, form, item.files.map(fileName).join(", "), size) : await api.post<Idea>(path, form);
       if (idea.status === "reading") expectIdeaChange(idea.id);
       upsertIdea(qc, pid, idea);
     }, errorMessage);

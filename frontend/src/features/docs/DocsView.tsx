@@ -35,6 +35,8 @@ import { base, rel, ReleaseContext, releaseHref, releaseOf, siteHref, useDocFile
 import { ReleaseBadges, ReleasePicker, ReleasesTab } from "./Releases";
 import { SiteSettings, Visibility } from "./SiteSettings";
 import { dragsFiles, droppedFiles } from "../../lib/drag";
+import { useUpload } from "../../lib/upload";
+import { UploadProgress } from "../../components/UploadProgress";
 
 type Tab = "pages" | "rules" | "files" | "versions" | "settings";
 
@@ -624,23 +626,15 @@ function FilesTab({ site }: { site: DocSite }) {
   const files = useDocFiles(project.id, site.id);
   const refresh = useDocsRefresh(project.id);
   const input = useRef<HTMLInputElement>(null);
-  const [busy, setBusy] = useState(false);
+  const { progress, upload: uploadTo, cancel } = useUpload();
   const [error, setError] = useState("");
   const [copied, setCopied] = useState<number | null>(null);
   const upload = async (list: File[]) => {
     if (!list.length) return;
-    setBusy(true);
     setError("");
-    try {
-      const form = new FormData();
-      for (const f of list) form.append("files", f);
-      await api.post(`${base(project.id)}/sites/${site.id}/files`, form);
-      await refresh();
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setBusy(false);
-    }
+    const { stored, error: failed } = await uploadTo(`${base(project.id)}/sites/${site.id}/files`, list);
+    if (failed) setError(failed);
+    if (stored) await refresh().catch((e: unknown) => setError(errorMessage(e)));
   };
   return (
     <div
@@ -656,13 +650,14 @@ function FilesTab({ site }: { site: DocSite }) {
         <div className="flex flex-wrap items-center gap-2 rule-b pb-1.5">
           <h2 className="caps flex-1">{t("docs.files.title")}</h2>
           {canWrite && (
-            <Button size="sm" variant="primary" icon={<Upload className="size-3.5" />} loading={busy} onClick={() => input.current?.click()}>
+            <Button size="sm" variant="primary" icon={<Upload className="size-3.5" />} loading={!!progress} onClick={() => input.current?.click()}>
               {t("docs.files.upload")}
             </Button>
           )}
           <input ref={input} type="file" multiple hidden onChange={(e) => (void upload(Array.from(e.target.files ?? [])), (e.target.value = ""))} />
         </div>
         <p className="text-fg-2">{t("docs.files.hint")}</p>
+        {progress && <UploadProgress state={progress} onCancel={cancel} />}
         {error && <ErrorText error={error} />}
         {files.isLoading ? (
           <Spinner />

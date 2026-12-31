@@ -710,6 +710,8 @@ export interface Meta {
   mcp_oauth_resource?: string;
   statuses: TaskStatus[];
   pinned_note_budget_chars: number;
+  /** The largest file the server takes. */
+  max_upload_mb?: number;
   /** Semantic search can exist here: PostgreSQL with pgvector. */
   semantic_search: boolean;
   /** The running version ("X.Y.Z" or "edge-<commit>" in `name`) and how many newer ones exist (commits; for a release: releases, the newest in `latest`); null: the build does not know, or the check is off. */

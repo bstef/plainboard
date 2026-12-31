@@ -743,6 +743,24 @@
     "recordedBy": "(recorded by {{name}})",
     "withdrawn": "Withdrawn"
   },
+  "errors": {
+    "status": "The server answered with error {{status}}.",
+    "tooLarge": "The server refused this as too large (error 413)."
+  },
+  "upload": {
+    "tooLarge": "“{{name}}” is too large: {{size}}. A file may have at most {{max}} MB.",
+    "progress": "{{percent}}% · {{loaded}} of {{total}}",
+    "finishing": "Sent, waiting for the server…",
+    "nth": "file {{index}} of {{count}}",
+    "label": "Uploading {{name}}",
+    "cancel": "Cancel upload",
+    "failed": "“{{name}}” was not uploaded. {{reason}}",
+    "rest": "Not uploaded either: {{names}}.",
+    "stalled": "The connection stood still for too long. Please try again.",
+    "unanswered": "The file was sent, but the server did not answer. Please try again.",
+    "broken": "The connection broke off. Check your connection and try again. If it happens every time, a proxy in front of PlainBoard may not accept a file of {{size}}.",
+    "proxyTooLarge": "A proxy in front of PlainBoard does not accept a file of {{size}} (error 413)."
+  },
   "audio": {
     "play": "Play {{name}}",
     "pause": "Pause {{name}}",

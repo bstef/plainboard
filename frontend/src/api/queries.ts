@@ -1,5 +1,6 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { api } from "./client";
+import { setUploadLimit } from "../lib/upload";
 import { mergeNewest } from "./conversation";
 import type {
   Account,
@@ -137,7 +138,12 @@ export function useReadMentions() {
     onSettled: () => qc.invalidateQueries({ queryKey: qk.mentions }),
   });
 }
-export const useMeta = () => useQuery({ queryKey: qk.meta, queryFn: () => api.get<Meta>("/meta"), staleTime: 60_000 });
+export const useMeta = () => useQuery({ queryKey: qk.meta, queryFn: loadMeta, staleTime: 60_000 });
+async function loadMeta(): Promise<Meta> {
+  const meta = await api.get<Meta>("/meta");
+  setUploadLimit(meta.max_upload_mb);
+  return meta;
+}
 export const useSettings = () => useQuery({ queryKey: qk.settings, queryFn: () => api.get<SettingsResponse>("/settings") });
 export const useAccounts = () => useQuery({ queryKey: qk.accounts, queryFn: () => api.get<Account[]>("/accounts") });
 export const useSecrets = (pid: number | null) =>

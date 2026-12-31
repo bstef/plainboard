@@ -69,6 +69,7 @@ async def meta(runner: Runner, session: Session) -> dict[str, Any]:
         "mcp_oauth_resource": get_config().mcp_oauth_resource,
         "statuses": [s.value for s in TaskStatus],
         "pinned_note_budget_chars": note_service.PINNED_LARGE_CHARS,
+        "max_upload_mb": get_config().max_upload_mb,  # per file: the browser refuses a larger one before it uploads it
         # Semantic search can exist here (PostgreSQL with pgvector): the project settings show its switch.
         "semantic_search": await search_service.available(session),
         # The running commit and how far it is behind the newest PlainBoard; None: not known or not wanted.

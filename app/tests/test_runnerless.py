@@ -24,6 +24,7 @@ def test_runnerless_is_opt_in(client):
     assert response.status_code == 200
     assert response.json()["runnerless"] is False
     assert response.json()["runner_ok"] is True
+    assert response.json()["max_upload_mb"] == get_config().max_upload_mb
 
 
 def test_runnerless_mcp_uses_the_board_without_dispatching(request, monkeypatch):
