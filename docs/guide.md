@@ -124,7 +124,7 @@ whole installation. Everyone finds their own account here; the rest is for admin
 | Team | Pause this project for good; how many agents work at once, which subscription they run on, whether the manager is told when work is finished |
 | Board | When tickets leave *Review* and when done tickets are archived |
 | Builds | Whether it builds on [build servers](#build-servers), on which, and what happens when none is there |
-| Secrets | Keys and tokens for this project's agents only |
+| Secrets | Keys and tokens for this project's agents only: for all of them or for chosen ones |
 | Members | Who sees the project, as viewer, member or owner |
 | Public API | Keys for showing progress on a website |
 | Advanced | A GitHub token for this project (with a test), a shared folder, deleting the project: with or without the folders its agents worked in |
@@ -342,7 +342,7 @@ Everything of the project then runs there: its agents' turns, background jobs, c
 branches, previews and the browser window (both reach PlainBoard through the runner's connection).
 Moving a project is only possible while nothing of it runs (pause it first, or let it finish). Its
 workspaces don't move: the new runner clones the repositories again, and each runner has its own home
-(installed tools). The setup script, secrets and credentials go with every turn, as before, and only
+(installed tools). The setup script, the agent's secrets and credentials go with every turn, as before, and only
 to the project's own runner. Ticket attachments are copied to it when an agent starts a turn.
 
 If the line breaks for a moment (network, a proxy, a restart of PlainBoard's server), the runner

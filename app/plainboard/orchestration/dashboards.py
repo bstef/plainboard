@@ -146,7 +146,7 @@ class DashboardWatcher:
                         return  # changed or deleted meanwhile
                     data, error = None, None
                     try:
-                        data = await sources.fetch(s, self._runs, project, DashboardSource.model_validate(raw), dash_service.script_env(values))
+                        data = await sources.fetch(s, self._runs, project, DashboardSource.model_validate(raw), dash_service.script_env(values), dash_service.writer_of(d, raw))
                     except sources.SourceError as exc:
                         error = str(exc)
                     except Exception as exc:  # noqa: BLE001 - shown at the block, with its time

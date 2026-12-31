@@ -161,8 +161,8 @@ export async function putSettings(qc: QueryClient, values: Record<string, unknow
   return fresh;
 }
 export const useProjects = () => useQuery({ queryKey: qk.projects, queryFn: () => api.get<Project[]>("/projects") });
-export const useAgents = (pid: number) =>
-  useQuery({ queryKey: qk.agents(pid), queryFn: () => api.get<Agent[]>(`/projects/${pid}/agents`) });
+export const useAgents = (pid: number | null) =>
+  useQuery({ queryKey: qk.agents(pid ?? 0), queryFn: () => api.get<Agent[]>(`/projects/${pid}/agents`), enabled: pid !== null });
 export const useSupportAgents = (pid: number) =>
   useQuery({ queryKey: qk.supportAgents(pid), queryFn: () => api.get<SupportAgent[]>(`/projects/${pid}/support-agents`) });
 const SUPPORT_PAGE = 50;

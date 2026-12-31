@@ -109,7 +109,7 @@ class AgentBuilds:
         repos = {r.name: r for r in repo_service.accessible(agent, await repo_service.list_for_project(s, project.id))}
         if any(x.folder not in repos for x in body.sources):
             raise NotHere("Not a repository of this agent")
-        env, command, why = await self._without_secrets(s, project, body)
+        env, command, why = await self._without_secrets(s, project, agent, body)
         if why and body.no_local:
             return AgentBuildOut(do="done", end="stopped", no_server=True, reason=f"{why[0].upper()}{why[1:]}.")
         why = f"On the project's runner: {why}." if why else ""
@@ -131,15 +131,16 @@ class AgentBuilds:
         return await self.state(s, owner, body.id)
 
     @staticmethod
-    async def _without_secrets(s: AsyncSession, project: Project, body: AgentBuildIn) -> tuple[dict[str, str], str, str]:
+    async def _without_secrets(s: AsyncSession, project: Project, agent: Agent, body: AgentBuildIn) -> tuple[dict[str, str], str, str]:
         """What of it may go to a build server, and why it may not at all: with a secret the project has not released
-        it runs on the project's runner, where the agent has all of them. The row then holds no secret either."""
+        it runs on the project's runner, where the agent has those it gets. The row then holds no secret either."""
         released = set(build_service.settings_of(project).secrets)
         env = {k: v for k, v in body.env.items() if not k.startswith(("PLAINBOARD_", "TINI_"))}
-        credentials = await permissions.credentials(s, project)
-        redact = secret_service.redactor({**credentials.secrets, "GH_TOKEN": credentials.github_token or "", "GIT_SSH_KEY": credentials.git_ssh_key or ""})
+        credentials = await permissions.credentials(s, project, agent_id=agent.id)
+        released &= set(credentials.secrets)
+        redact = secret_service.redactor({**credentials.guarded, "GH_TOKEN": credentials.github_token or "", "GIT_SSH_KEY": credentials.git_ssh_key or ""})
         env = {k: v for k, v in env.items() if k not in released}  # it gets these anyway
-        hidden = [k for k, v in env.items() if k.startswith(PRIVATE) or k in credentials.secrets or redact(v) != v]
+        hidden = [k for k, v in env.items() if k.startswith(PRIVATE) or k in credentials.guarded or redact(v) != v]
         command = redact(body.command)
         if hidden or command != body.command:
             return {}, command, f"it uses {', '.join(hidden[:3]) or 'a secret'}, which is not released for builds"

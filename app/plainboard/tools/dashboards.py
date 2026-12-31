@@ -98,7 +98,7 @@ async def save_dashboard(ctx: ToolContext, args: SaveDashboardArgs) -> str:
         raise ToolError("Give spec or patch, not both")
     if not args.id:
         spec = args.spec if args.spec is not None else dash_service.patch({}, args.patch or [])
-        d = await dash_service.create(ctx.session, ctx.project.id, args.name or "Dashboard", spec, by, agent=True, text=args.summary or "created")
+        d = await dash_service.create(ctx.session, ctx.project.id, args.name or "Dashboard", spec, by, agent=ctx.agent.id, text=args.summary or "created")
         if d.draft:
             return f"Dashboard {d.id} created; its scripts wait as a draft until the user applies it."
         return f"Dashboard {d.id} created."
@@ -109,7 +109,7 @@ async def save_dashboard(ctx: ToolContext, args: SaveDashboardArgs) -> str:
         return f"Dashboard {d.id} saved."
     base = d.draft["spec"] if d.draft else d.spec
     spec = args.spec if args.spec is not None else dash_service.patch(base, args.patch or [])
-    if await dash_service.save(ctx.session, d, spec, by, args.summary, agent=True):
+    if await dash_service.save(ctx.session, d, spec, by, args.summary, agent=ctx.agent.id):
         return f"Dashboard {d.id} saved as version {d.version}."
     return f"Dashboard {d.id}: saved as a draft, since a script is new or changed; the user applies or discards it."
 
@@ -118,7 +118,7 @@ async def save_dashboard(ctx: ToolContext, args: SaveDashboardArgs) -> str:
 async def test_source(ctx: ToolContext, args: TestSourceArgs) -> str:
     filters: dict[str, Any] = dict(args.filters)
     if args.source is not None:
-        src = args.source
+        src, writer = args.source, ctx.agent.id
         values = {k: v for k, v in filters.items()}
     else:
         if not args.dashboard_id or not args.source_id:
@@ -128,9 +128,10 @@ async def test_source(ctx: ToolContext, args: TestSourceArgs) -> str:
         if args.source_id not in spec.sources:
             raise ToolError(f"Dashboard {d.id} has no source {args.source_id}")
         src = spec.sources[args.source_id]
+        writer = dash_service.writer_of(d, (d.draft["spec"] if d.draft else d.spec)["sources"][args.source_id])
         values = dash_service.filter_values(spec, filters)
     try:
-        data = await sources.fetch(ctx.session, ctx.runs, ctx.project, src, dash_service.script_env(values))
+        data = await sources.fetch(ctx.session, ctx.runs, ctx.project, src, dash_service.script_env(values), writer)
     except sources.SourceError as exc:
         raise ToolError(f"The source failed: {exc}") from exc
     return truncate(_json(data), SHOWN)

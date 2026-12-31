@@ -167,6 +167,23 @@ def patch(spec: dict[str, Any], ops: list[dict[str, Any]]) -> dict[str, Any]:
     return spec
 
 
+def source_key(src: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(src, sort_keys=True).encode()).hexdigest()[:32]
+
+
+def writer_of(d: Dashboard, src: dict[str, Any]) -> int | None:
+    """The agent that wrote a source of the dashboard (0: gone). None: a person did."""
+    return (d.source_writers or {}).get(source_key(src))
+
+
+def _wrote(d: Dashboard, spec: dict[str, Any], agent_id: int) -> None:
+    """Remember which sources of ``spec`` are the agent's: those neither the dashboard nor its draft has like that. By
+    content, so it holds for the draft, for what is applied later and for an older version that is brought back."""
+    there = {source_key(src) for old in (d.spec, (d.draft or {}).get("spec")) for src in ((old or {}).get("sources") or {}).values()}
+    new = {source_key(src) for src in (spec.get("sources") or {}).values()} - there
+    d.source_writers = {**(d.source_writers or {}), **dict.fromkeys(new, agent_id)}
+
+
 # --- dashboards
 
 
@@ -193,13 +210,15 @@ def _draft(spec: dict[str, Any], by: str, text: str) -> dict[str, Any]:
     return DashboardDraft(spec=spec, summary=text[:500], by=by[:200], at=utcnow().isoformat() + "Z").model_dump()
 
 
-async def create(session: AsyncSession, project_id: int, name: str, spec: dict[str, Any] | None, by: str, *, agent: bool = False, text: str = "") -> Dashboard:
-    """``agent``: made by an agent: a spec with scripts waits as a draft, the dashboard starts empty."""
+async def create(session: AsyncSession, project_id: int, name: str, spec: dict[str, Any] | None, by: str, *, agent: int | None = None, text: str = "") -> Dashboard:
+    """``agent``: the id of the agent that makes it: a spec with scripts waits as a draft, the dashboard starts empty."""
     if not name.strip():
         raise ServiceError("A dashboard needs a name")
     checked = check(spec)
     d = Dashboard(project_id=project_id, name=name.strip()[:200], spec={}, version=1, created_by=by[:200])
-    if agent and new_scripts({}, checked):
+    if agent is not None:
+        _wrote(d, checked, agent)
+    if agent is not None and new_scripts({}, checked):
         d.draft = _draft(checked, by, text or "created")
     else:
         d.spec = checked
@@ -211,17 +230,19 @@ async def create(session: AsyncSession, project_id: int, name: str, spec: dict[s
     return d
 
 
-async def save(session: AsyncSession, d: Dashboard, spec: dict[str, Any], by: str, text: str = "", *, agent: bool = False) -> bool:
-    """Save a whole spec. ``agent``: a new or changed script makes it a draft (returns False); otherwise it
+async def save(session: AsyncSession, d: Dashboard, spec: dict[str, Any], by: str, text: str = "", *, agent: int | None = None) -> bool:
+    """Save a whole spec. ``agent``: the id of the agent that does; a new or changed script makes it a draft (returns False); otherwise it
     applies at once as a new version (True), and an open draft is replaced by it."""
     checked = check(spec)
-    if agent and new_scripts(d.spec, checked):
+    if agent is not None:
+        _wrote(d, checked, agent)
+    if agent is not None and new_scripts(d.spec, checked):
         d.draft = _draft(checked, by, text)
         d.updated_at = utcnow()
         await session.commit()
         publish(d)
         return False
-    if agent:
+    if agent is not None:
         d.draft = None  # what the agent built on is in this spec
     if checked != d.spec:
         d.spec, d.version = checked, d.version + 1

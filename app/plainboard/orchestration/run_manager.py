@@ -2200,13 +2200,13 @@ class RunManager:
                 conv.account_key, run.account_key = account.key, account.key
             if account or s.is_modified(conv):
                 await s.commit()
-            credentials = await permissions.credentials(s, project, values, account_service.fields(account))
+            credentials = await permissions.credentials(s, project, values, account_service.fields(account), agent_id=agent.id)
             ctx = RunContext(
                 run_id=run.id,
                 project_id=project.id,
                 agent_id=agent.id,
                 token=secrets.token_urlsafe(32),
-                redact=secret_service.redactor(credentials.secrets),
+                redact=secret_service.redactor(credentials.guarded),
                 account_key=account.key if account else None,
                 assignment_id=run.assignment_id,
                 task_id=run.task_id,
@@ -2227,6 +2227,7 @@ class RunManager:
                     repos=await repo_service.specs_for_agent(s, agent),
                     shared=bool(project.workspace_path),
                     setup_script=project.setup_script,
+                    setup_lacks=sorted(set(credentials.guarded) - set(credentials.secrets)),
                 ),
                 credentials=credentials,
                 bridge=ToolBridgeSpec(
@@ -2759,12 +2760,14 @@ class RunManager:
         env: dict[str, str] | None = None,
         folder: str = "",
         action_run_id: int | None = None,
+        writer_id: int | None = None,
     ) -> Job:
         """``assignment_id``: the assignment that needs this job's result and stays open until it ends.
         ``env``: more environment variables (an action's options); ``folder``: a folder in the workspace to run in;
-        ``action_run_id``: the action run it is (#213)."""
+        ``action_run_id``: the action run it is (#213); ``writer_id``: the agent that wrote the command (0: gone), if it may
+        be another than the one in whose workspace it runs: the job gets that agent's secrets."""
         key = secrets.token_hex(8)
-        async with self._launched(s, project, agent, command, key, env, folder) as state:
+        async with self._launched(s, project, agent, command, key, env, folder, writer_id) as state:
             # Only now, so that the watcher never looks for a job the runner has not accepted yet.
             return await job_service.add(s, project.id, agent.id, key, command, state.log_path, assignment_id, action_run_id)
 
@@ -2775,7 +2778,7 @@ class RunManager:
 
     @asynccontextmanager
     async def _launched(
-        self, s: AsyncSession, project: Project, agent: Agent, command: str, key: str, env: dict[str, str] | None = None, folder: str = ""
+        self, s: AsyncSession, project: Project, agent: Agent, command: str, key: str, env: dict[str, str] | None = None, folder: str = "", writer_id: int | None = None
     ) -> AsyncIterator[JobState]:
         self.require_runner()
         values = await settings_service.get_all(s)
@@ -2783,7 +2786,7 @@ class RunManager:
             id=key,
             command=command,
             workspace=workspace_path(project, agent) + (f"/{folder}" if folder else ""),
-            credentials=await permissions.credentials(s, project, values),
+            credentials=await permissions.credentials(s, project, values, agent_id=agent.id if writer_id is None else writer_id),
             env={**(env or {}), "PLAINBOARD_AGENT": str(agent.id), **self.builds.agents.environment(project, agent, f"job:{key}")},
         )
         if not self.runners.ready(project.id):  # at once, not after the connect timeout
@@ -2881,7 +2884,7 @@ class RunManager:
             text = f"{job_service.label(job)} was lost because its container restarted, and may be half done. Check its state and start it again if needed. Log: {job.log_path}"
         else:
             await job_service.finish(s, job, JobStatus.SUCCEEDED if state.exit_code == 0 else JobStatus.FAILED, state.exit_code)
-            redact = secret_service.redactor(secret_service.env(await permissions.secrets(s, project)) if project else {})
+            redact = await permissions.redactor(s, project) if project else str
             took = timing_service.duration((job.finished_at - job.created_at).total_seconds())  # the agent has no clock: say it
             text = f"{job_service.label(job)} finished with exit code {state.exit_code} after {took}. Log: {job.log_path}\nOutput:\n{redact(state.preview or state.tail)}"
         await self._tell_job_end(s, job, project, text)

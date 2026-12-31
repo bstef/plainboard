@@ -1908,6 +1908,8 @@ class Action(Timestamps, Base):
     # Its history: [{at, by, what, command?}], with the command it had before an agent changed it.
     changes: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     created_by_agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"))
+    # The agent that wrote what it runs now: it gets the secrets that agent gets (services/secrets.py). 0: that agent is gone.
+    writer_id: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class ActionNext(Base):
@@ -1948,6 +1950,9 @@ class Dashboard(Timestamps, Base):
     # An AI change with a new or changed script waits here for the user: {spec, summary, by, at}.
     draft: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     share_token: Mapped[str | None] = mapped_column(String(64), unique=True)  # a secret read-only link
+    # Which agent wrote a source ({services/dashboards.source_key: agent id, 0: gone}): it gets the secrets that agent
+    # gets. A source that is not in here is a person's.
+    source_writers: Mapped[dict[str, int]] = mapped_column(JSON, default=dict)
     created_by: Mapped[str] = mapped_column(String(200), default="")
 
 
@@ -2113,6 +2118,8 @@ class Secret(Timestamps, Base):
     name: Mapped[str] = mapped_column(String(100))
     value_enc: Mapped[str | None] = mapped_column(Text)
     description: Mapped[str] = mapped_column(String(300), default="")
+    all_agents: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())  # a global one always goes to all
+    agent_ids: Mapped[list[int]] = mapped_column(JSON, default=list)  # without all_agents: these agents only
 
 
 class Skill(Timestamps, Base):

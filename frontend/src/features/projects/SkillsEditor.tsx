@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import { api } from "../../api/client";
 import { useAgents } from "../../api/queries";
 import type { Agent, Skill } from "../../api/types";
+import { AgentPicker, toggled } from "../../components/AgentPicker";
 import { Button, ErrorText, IconButton, Input, Toggle } from "../../components/ui";
 import { formatBytes, timeAgo } from "../../lib/format";
 
@@ -120,7 +121,7 @@ function SkillRow({
   const patch = (body: Partial<Pick<Skill, "enabled" | "all_agents" | "agent_ids">>) => run(`${path}/patch`, () => api.patch(path, body));
   const [agentIds, changeAgents] = useOptimistic(skill.agent_ids);
   const toggleAgent = (id: number) =>
-    void changeAgents(agentIds.includes(id) ? agentIds.filter((a) => a !== id) : [...agentIds, id], (agent_ids) => patch({ agent_ids }));
+    void changeAgents(toggled(agentIds, id), (agent_ids) => patch({ agent_ids }));
   const remove = () => confirm(t("skills.confirmDelete", { name: skill.name })) && run(path, () => api.del(path));
   const source = skill.source === "git" ? [skill.source_url, skill.source_path, skill.source_ref].filter(Boolean).join(" · ") : t("skills.uploaded");
 
@@ -163,23 +164,7 @@ function SkillRow({
         <Toggle checked={skill.all_agents} onChange={(all_agents) => patch({ all_agents })} label={t("skills.allAgents")} />
       </div>
       {!skill.all_agents && (
-        <div className="flex flex-wrap gap-1.5">
-          {agents.map((agent) => {
-            const on = agentIds.includes(agent.id);
-            return (
-              <button
-                key={agent.id}
-                type="button"
-                aria-pressed={on}
-                onClick={() => toggleAgent(agent.id)}
-                className={`rounded-sm px-2 py-0.5 ring-1 ring-inset touch:py-2 ${on ? "bg-sunk font-medium text-fg ring-line-2" : "text-fg-3 ring-line hover:text-fg"}`}
-              >
-                {agent.name}
-              </button>
-            );
-          })}
-          {agentIds.length === 0 && <span className="text-fg-3">{t("skills.noAgents")}</span>}
-        </div>
+        <AgentPicker agents={agents} chosen={agentIds} onToggle={toggleAgent} empty={t("skills.noAgents")} />
       )}
     </div>
   );

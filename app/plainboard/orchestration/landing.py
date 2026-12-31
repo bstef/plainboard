@@ -54,6 +54,7 @@ from datetime import datetime, timedelta
 from time import monotonic
 
 from plainboard_protocol import Credentials, JobState, PromotePushSpec, PullRequestCheck, PullRequestState, RepoSpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec
+from plainboard_protocol.secret_findings import on_remote
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -122,6 +123,9 @@ def base_result(checks: list[PullRequestCheck], age: float) -> str:
     if not checks or pending or any(c.state == "cancelled" for c in checks):
         return "none"
     return "passed"
+
+
+PUSH_DETAIL = 1200  # of why a push was refused, for the manager: which secret is where fits in it
 
 
 def base_moved(detail: str) -> bool:
@@ -305,7 +309,7 @@ class LandingWatcher:
             slug=landing_service.github_slug(repo),
             key=landing_service.train_key(repo),
             remote=landing_service.remote(repo),
-            redact=secret_service.redactor(credentials.secrets),
+            redact=secret_service.redactor(credentials.guarded),
         )
 
     async def _repository(self, s: AsyncSession, repository_id: int, now: datetime, quick: bool = False) -> None:
@@ -408,7 +412,7 @@ class LandingWatcher:
         elif base_moved(landed.detail):
             await self._abort(s, r, train, members, now)  # assembled and checked again on the new base
         else:
-            await self._stuck(s, r, train, members, f"passed the check but could not be pushed to {train.base}: {truncate(landed.detail, 300)}")
+            await self._stuck(s, r, train, members, f"passed the check but could not be pushed to {train.base}: {truncate(landed.detail, PUSH_DETAIL)}")
         return True
 
     async def _no_result(self, s: AsyncSession, r: Repo, train: Train, members: list[Landing], build: Build, now: datetime) -> None:
@@ -535,7 +539,7 @@ class LandingWatcher:
         branches = ", ".join(m.branch for m in members)
         await self._tell_manager(
             s, r,
-            f"The train with {branches} passed its checks but could not be merged: {truncate(merged.detail, 300)} "
+            f"The train with {branches} passed its checks but could not be merged: {truncate(merged.detail, PUSH_DETAIL)} "
             f"Merge pull request #{train.number} by hand or remove what blocks it; PlainBoard notices when it is merged. No further train leaves in {r.repo.name} until then.",
         )
         return False
@@ -790,7 +794,7 @@ class LandingWatcher:
         await flow_log.record(
             s, r.project.id, "train.quick_check" if result.needs_quick_check else "train.departed" if train else "train.empty", train_id=train.id if train else None, branches=[p.branch for p in on_train],
             ready=len(waiting), size_limit=size, repaired_group=group is not None, mode=r.mode, landed_already=list(result.landed), conflicts=list(result.conflicts),
-            missing=list(result.missing), unchanged=list(result.unchanged), waits=list(result.waits), held=list(result.held),
+            missing=list(result.missing), unchanged=list(result.unchanged), waits=list(result.waits), held=list(result.held), leaks=list(result.leaks),
         )  # fmt: skip
 
         await self._left_out(s, r, result, by_branch, tickets, now, busy)
@@ -897,7 +901,7 @@ class LandingWatcher:
             if self._held.get(landing.id) != busy.key:
                 self._held[landing.id] = busy.key
                 await flow_log.record(s, r.project.id, "landing.held", landing_id=landing.id, task_id=landing.task_id, branch=branch, files=list(busy.files), minutes=landing_service.CONFLICT_HOLD_SECONDS // 60)
-        for branch, why in [*((b, "is not on the remote any more") for b in result.missing), *((b, "still fails, and nothing new was pushed since") for b in result.unchanged)]:
+        for branch, why in [*((b, "is not on the remote any more") for b in result.missing), *((b, on_remote(found)) for b, found in result.leaks.items()), *((b, "still fails, and nothing new was pushed since") for b in result.unchanged)]:
             landing = by_branch[branch]
             landing.status, landing.group_no = LandingStatus.STUCK, None
             await s.commit()
@@ -925,7 +929,7 @@ class LandingWatcher:
             listing = "; ".join([await label(s, m) for m in landed])
             await flow_log.record(s, r.project.id, "train.stuck", branches=[m.branch for m in landed], what=truncate(pushed.detail, 300))
             await self._tell_manager(
-                s, r, f"Not landed in {r.repo.name}: {listing} could not be pushed to {result.base}: {truncate(pushed.detail, 300)} Fix the cause, then hand them over again with merge_when_green."
+                s, r, f"Not landed in {r.repo.name}: {listing} could not be pushed to {result.base}: {truncate(pushed.detail, PUSH_DETAIL)} Fix the cause, then hand them over again with merge_when_green."
             )
             return True
         # What landed since the last check run and still waits for the next one is checked with this.

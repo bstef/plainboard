@@ -21,6 +21,7 @@ for the whole installation (``own_accounts_off``, ``switched_off``): nothing run
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from plainboard_protocol import Credentials
@@ -175,20 +176,38 @@ async def shared(session: AsyncSession, project: Project) -> bool:
     return may_use_shared(await owner(session, project))
 
 
-async def secrets(session: AsyncSession, project: Project) -> list[Secret]:
-    """The secrets the project's agents get: its own, and the global ones if it may use them."""
-    return await secret_service.effective(session, project.id, shared=await shared(session, project))
+async def secrets(session: AsyncSession, project: Project, agent_id: int | None = None) -> list[Secret]:
+    """The project's secrets: its own, and the global ones if it may use them. ``agent_id``: only those this agent gets
+    (0: an agent that is gone). A project's own replaces the global one for every agent, also those that don't get it."""
+    found = await secret_service.effective(session, project.id, shared=await shared(session, project))
+    return [s for s in found if secret_service.goes_to(s, agent_id)]
 
 
-async def credentials(session: AsyncSession, project: Project, values: dict[str, Any] | None = None, account: dict[str, Any] | None = None) -> Credentials:
+async def redactor(session: AsyncSession, project: Project) -> Callable[[str], str]:
+    """Takes the values of all the project's secrets out of a text, whoever gets them."""
+    return secret_service.redactor(secret_service.env(await secrets(session, project)))
+
+
+async def credentials(
+    session: AsyncSession, project: Project, values: dict[str, Any] | None = None, account: dict[str, Any] | None = None, *, agent_id: int | None = None
+) -> Credentials:
     """Everything a run, job or git operation of the project gets: its own GitHub token (else the installation's,
-    if it may use it), the secrets it may use (``Credentials.secrets``), and ``account`` (``accounts.fields``)."""
+    if it may use it), the secrets it may use (``Credentials.secrets``), and ``account`` (``accounts.fields``).
+    ``agent_id``: whose work it is, or who wrote what runs, so it gets only that agent's secrets; None: no agent's.
+    ``Credentials.guarded`` has all of them: for redaction and the check of a push, never for an environment."""
     values = values if values is not None else await settings_service.get_all(session)
     share = await shared(session, project)
     if not share:
         values = {k: v for k, v in values.items() if k not in INSTALLATION_ONLY}
-    env = secret_service.env(await secret_service.effective(session, project.id, shared=share))
-    return settings_service.credentials(values, decrypt(project.github_token_enc), env, account)
+    found = await secret_service.effective(session, project.id, shared=share)
+    everything = secret_service.env(found)
+    env = {s.name: everything[s.name] for s in found if s.name in everything and secret_service.goes_to(s, agent_id)}
+    return settings_service.credentials(values, decrypt(project.github_token_enc), env, account).model_copy(update={"guarded": everything})
+
+
+def without_secrets(credentials: Credentials) -> Credentials:
+    """For a turn that runs no commands: the project's secrets stay home."""
+    return credentials.model_copy(update={"secrets": {}, "guarded": {}})
 
 
 def github_hint(credentials: Credentials) -> str:

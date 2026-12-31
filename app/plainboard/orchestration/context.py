@@ -190,7 +190,7 @@ class ContextManager:
         workspace = workspace_path(project, agent)
         project_repos = await repo_service.list_for_project(session, project.id)
         repos_by_agent = {a.id: [r.name for r in repo_service.accessible(a, project_repos)] for a in team} if project_repos else None
-        secrets = [(s.name, s.description) for s in await permissions.secrets(session, project)]
+        secrets = [(s.name, s.description) for s in await permissions.secrets(session, project, agent.id)]
         linked = [x.project.name for x in await issue_links.links(session, project.id)] if agent.is_manager else None
         release = collab.settings(project)["publish"] if agent.is_manager and await collab.enabled(session, project) else ""
         people = [(u.username, u.name) for u in await mention_service.people(session, project.id)]

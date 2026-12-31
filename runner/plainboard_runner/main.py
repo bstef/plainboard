@@ -17,10 +17,11 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import Response, StreamingResponse
-from plainboard_protocol import ACCOUNT_KEY_PATTERN, DEFAULT_ACCOUNT, BranchRef, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CommitRef, CompletionResult, CompletionSpec, Credentials, DeleteSpec, ErrorEvent, FolderMoves, PhaseEvent, NoticesReadEvent, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, JobPort, JobTiming, JobSpec, JobState, LeftoverResult, LeftoverSpec, LimitsEvent, MachineUsage, ProjectFiles, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, files_digest, PullRequestCheck, PullRequestRef, PullRequestState, RepoSpec, RerunRef, RunSpec, SessionsDelete, SkillFetch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamRef, UpstreamState
+from plainboard_protocol import ACCOUNT_KEY_PATTERN, DEFAULT_ACCOUNT, BranchRef, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CommitRef, CompletionResult, CompletionSpec, Credentials, DeleteSpec, ErrorEvent, FolderMoves, PhaseEvent, NoticesReadEvent, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, JobPort, JobTiming, JobSpec, JobState, LeftoverResult, LeftoverSpec, LimitsEvent, MachineUsage, ProjectFiles, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, files_digest, PullRequestCheck, PullRequestRef, PullRequestState, RepoSpec, RerunRef, RunSpec, SecretScanResult, SecretScanSpec, SessionsDelete, SkillFetch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamRef, UpstreamState
 from plainboard_protocol.builds import BuildDescription, BuildPackSpec, BuildPlace, MirrorJobEnd, MirrorJobLength, MirrorJobSpec
 from pydantic import BaseModel, Field
 
+from plainboard_protocol.secret_findings import LEAKED
 from . import apt_queue
 from . import build_command
 from . import build_source
@@ -38,6 +39,7 @@ from . import leftovers
 from . import notices
 from . import ports
 from . import promote
+from . import push_check
 from . import signins
 from . import skills
 from . import snapshots
@@ -66,6 +68,11 @@ async def lifespan(_app: FastAPI):
     except OSError:
         log.warning("Could not put %s on the agents' PATH", build_command.NAME, exc_info=True)
     await asyncio.to_thread(apt_queue.install)
+    try:
+        push_check.install()
+        await push_check.start()
+    except OSError:
+        log.warning("Agents' pushes are not checked for secrets", exc_info=True)
     _background.add(asyncio.create_task(usage.keep_measured()))
     _background.add(asyncio.create_task(usage.keep_sampling()))
     _background.add(asyncio.create_task(codex_cli.keep_current()))  # a newer Codex CLI, for new models
@@ -79,6 +86,7 @@ async def lifespan(_app: FastAPI):
         for task in tasks:
             task.cancel()
         await browsers.close_all()
+        await push_check.stop()
 
 
 app = FastAPI(title="PlainBoard Runner", lifespan=lifespan)
@@ -777,6 +785,8 @@ async def github_merge(ref: MergeRequest) -> CheckResult:
             if ref.branch and await github.merged_soon(ref.credentials, ref.repo, ref.number):
                 await trains.delete_branches(ref.credentials, ref.remote, ref.key, {ref.branch: ref.head_sha})
             return CheckResult(ok=True, detail="fast-forward")
+        if pushed.detail.startswith(LEAKED):
+            return pushed  # merging the pull request would bring the same commits
     subject = ""
     if ref.delete_branches and ref.key and ref.remote:  # a train: named by what its branches change, not by their names
         subject = trains.merge_message(await trains.subjects(ref.credentials, ref.remote, ref.key, list(ref.delete_branches.values())))
@@ -795,6 +805,15 @@ async def github_merge(ref: MergeRequest) -> CheckResult:
 @app.post("/github/pull-request/close")
 async def github_close(ref: PullRequestRef) -> dict[str, bool]:
     return {"closed": await github.close(ref.credentials, ref.repo, ref.number)}
+
+
+@app.post("/git/secrets", response_model=SecretScanResult)
+async def git_secrets(spec: SecretScanSpec) -> SecretScanResult:
+    """Whether a pushed branch brings the value of a secret to the base branch."""
+    try:
+        return SecretScanResult(found=await trains.branch_leaks(spec))
+    except (WorkspaceError, ValueError, OSError) as exc:
+        raise HTTPException(502, str(exc)[:600]) from exc
 
 
 @app.post("/trains", response_model=TrainResult)
@@ -824,7 +843,7 @@ async def publish_train(spec: TrainSpec, result: TrainResult) -> TrainResult:
     if not spec.github:
         raise HTTPException(400, "Missing GitHub repository")
     try:
-        pushed = await trains.land(TrainLandSpec(credentials=spec.credentials, key=spec.key, remote=spec.remote, base=spec.branch, head_sha=result.head_sha))
+        pushed = await trains.land(TrainLandSpec(credentials=spec.credentials, key=spec.key, remote=spec.remote, base=spec.branch, head_sha=result.head_sha), onto=result.base)
         if not pushed.ok:
             raise WorkspaceError(pushed.detail)
         await _open_train(spec, result)

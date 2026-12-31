@@ -69,7 +69,7 @@ TABLES: tuple[Table, ...] = (
     Table("agents", reset={"account_id": None, "team_pause": False}, late={"doc_site_id": "doc_sites"}),
     Table("repositories", sealed=("token_enc", "ssh_key_enc"), reset={"tidied_at": None, "tidy_listed": None, "failing_told_at": None, "slow_told_at": None, "slow_told_seconds": None, "checks_baseline_at": None}),
     Table("mcp_servers", sealed=("env_enc", "headers_enc")),
-    Table("secrets", sealed=("value_enc",)),
+    Table("secrets", lists={"agent_ids": "agents"}, sealed=("value_enc",)),
     Table("skills", lists={"agent_ids": "agents"}),
     Table("public_api_keys"),
     Table("agent_mcp_servers", ("agent_id", "agents"), {"agent_id": "agents", "mcp_server_id": "mcp_servers"}, key=None),
@@ -308,6 +308,10 @@ async def import_project(session: AsyncSession, source: IO[bytes], *, passphrase
                     continue
                 for column, target in spec.lists.items():
                     values[column] = [new[target][i] for i in values.get(column) or [] if i in new.get(target, {})]
+                if spec.name == "actions":  # whose secrets it gets: an agent that is not in the file has none
+                    values["writer_id"] = new["agents"].get(row["writer_id"], 0) if "writer_id" in row else values.get("created_by_agent_id") or 0
+                elif spec.name == "dashboards":
+                    values["source_writers"] = {key: new["agents"].get(i, 0) for key, i in (values.get("source_writers") or {}).items()}
                 for column in spec.late:
                     values[column] = 0 if not table.c[column].nullable else None
                 values.update({column: value for column, value in spec.reset.items() if column in table.c})

@@ -128,6 +128,7 @@ async def create(
         project_id=project_id,
         agent_id=agent_id,
         created_by_agent_id=agent_id,
+        writer_id=agent_id or 0,
         name=name.strip()[:200],
         description=description.strip(),
         command=command,
@@ -145,8 +146,8 @@ async def create(
     return action
 
 
-async def update(session: AsyncSession, action: Action, fields: dict[str, Any], by: str = "") -> Action:
-    """``fields``: name, description, command, repository, options (ActionOption), next_ids."""
+async def update(session: AsyncSession, action: Action, fields: dict[str, Any], by: str = "", *, writer_id: int = 0) -> Action:
+    """``fields``: name, description, command, repository, options (ActionOption), next_ids. ``writer_id``: the agent that changes it."""
     changed: list[str] = []
     if "next_ids" in fields and fields["next_ids"] is not None:
         ids = await _check_next(session, action.project_id, action.id, fields["next_ids"])
@@ -171,6 +172,8 @@ async def update(session: AsyncSession, action: Action, fields: dict[str, Any], 
             raise ServiceError("An action needs a command")
         action.command = command
         _note(action, by, "command", before=before)  # visible in its history: what ran until now
+    if action.command != before or {"repository", "options"} & set(changed):
+        action.writer_id = writer_id  # it runs with this agent's secrets from now on, not with those of who wrote it before
     if changed:
         _note(action, by, "changed", fields=changed)
     action.updated_at = utcnow()

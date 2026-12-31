@@ -71,7 +71,10 @@ class Credentials(BaseModel):
     git_ssh_key: str | None = None  # private key for repositories with an SSH address and no key of their own
     git_author_name: str = "PlainBoard Agent"
     git_author_email: str = "agent@slop2gether.com"
-    secrets: dict[str, str] = Field(default_factory=dict)  # user-defined environment variables
+    secrets: dict[str, str] = Field(default_factory=dict)  # user-defined environment variables: only those this work gets
+    # All secrets of the project, also those the agent is not given: what a push and an output are checked for. They
+    # stay in the runner's memory, never in an environment, a file or a message.
+    guarded: dict[str, str] = Field(default_factory=dict)
 
 
 class RepoSpec(BaseModel):
@@ -89,6 +92,7 @@ class WorkspaceSpec(BaseModel):
     repos: list[RepoSpec] = Field(default_factory=list)
     shared: bool = False  # a folder also used by others (e.g. the user): checkouts are left alone
     setup_script: str = ""  # runs before the run if the runner has not run this exact script yet
+    setup_lacks: list[str] = Field(default_factory=list)  # names of the project's secrets this agent does not get
 
 
 class ToolDef(BaseModel):
@@ -639,6 +643,28 @@ class SessionsDelete(BaseModel):
     runs: list[str] = Field(default_factory=list)
 
 
+class SecretFinding(BaseModel):
+    """Where commits hold the value of a secret: its name, never the value."""
+
+    name: str
+    commit: str
+    path: str
+
+
+class SecretScanSpec(BaseModel):
+    """Whether a branch on the remote brings the value of a secret (``Credentials.guarded``) to the base branch."""
+
+    credentials: Credentials
+    key: str = Field(pattern=TRAIN_KEY)
+    remote: RepoSpec
+    base: str | None = None  # None: the repository's default branch
+    branch: str
+
+
+class SecretScanResult(BaseModel):
+    found: list[SecretFinding] = Field(default_factory=list)
+
+
 class TrainSpec(BaseModel):
     """Several finished branches to be checked together: merged, in order, onto the base branch in
     the runner's own clone of the repository, so that one check run covers all of them. Plain git:
@@ -679,6 +705,7 @@ class TrainResult(BaseModel):
     missing: list[str] = Field(default_factory=list)  # not on the remote
     unchanged: list[str] = Field(default_factory=list)  # left out: see TrainSpec.skip_unchanged
     landed: list[str] = Field(default_factory=list)  # already contained in the base branch
+    leaks: dict[str, list[SecretFinding]] = Field(default_factory=dict)  # left out: the branch holds the value of a secret
 
 
 class TrainCheckSpec(BaseModel):

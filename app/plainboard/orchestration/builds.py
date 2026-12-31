@@ -33,7 +33,7 @@ from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import INSTALLATION, bus, personal
-from ..models import ACTIVE_BUILDS, Agent, Build, BuildServer, BuildStatus, Job, JobStatus, Project, Promotion, PromotionStatus, Repository, Train, TrainStatus, utcnow
+from ..models import ACTIVE_BUILDS, Action, ActionRun, Agent, Build, BuildServer, BuildStatus, Job, JobStatus, Project, Promotion, PromotionStatus, Repository, Train, TrainStatus, utcnow
 from ..services import agents as agent_service
 from ..services import builds as build_service
 from ..services import permissions, runner_update
@@ -657,7 +657,8 @@ class Builds:
                 await self._again(s, b, "")
                 return
             settings = build_service.settings_of(project)
-            released = secret_service.env([x for x in await permissions.secrets(s, project) if x.name in settings.secrets]) if settings.secrets else {}
+            mine = await permissions.secrets(s, project, await self._whose(s, b)) if settings.secrets else []
+            released = secret_service.env([x for x in mine if x.name in settings.secrets])
             spec = BuildSpec(
                 id=b.key, project=project.id, slot=b.slot, sources=[BuildSource(repository=x["repository"], folder=x["folder"], commit=x["commit"]) for x in b.sources],
                 cwd=b.sources[0]["folder"], command=b.command, environment=BuildEnvironment(image=settings.image, setup_script=project.setup_script or ""), env={**b.here.get("env", {}), **released},
@@ -702,6 +703,15 @@ class Builds:
             if not started or isinstance(exc, RunnerUnavailable):
                 await self._not_given(build_id, server_id if self.servers.connected(server_id) else None)  # connected: it does not take it, others may
             # else it may run there: the next look at that server tells (_follow)
+
+    @staticmethod
+    async def _whose(s: AsyncSession, b: Build) -> int | None:
+        """Whose secrets it gets: its agent's, or those of the agent that wrote the action it belongs to. None: a check of PlainBoard's."""
+        if (b.owner or "").startswith("job:"):
+            q = select(Action.writer_id).join(ActionRun, ActionRun.action_id == Action.id).join(Job, Job.action_run_id == ActionRun.id)
+            if (writer := await s.scalar(q.where(Job.runner_id == b.owner[4:]))) is not None:
+                return writer
+        return 0 if b.agent_id is None and b.kind in (build_service.AGENT, build_service.QUICK) else b.agent_id
 
     async def _still_may(self, build_id: int, server_id: int) -> bool:
         async with self._runs._sm() as s:
@@ -954,7 +964,7 @@ class Builds:
         if read >= state.output_bytes and not (over and rest):
             return True
         project = await s.get(Project, b.project_id)
-        redact = secret_service.redactor(secret_service.env(await permissions.secrets(s, project)))
+        redact = await permissions.redactor(s, project)
         await s.commit()
         runner = self._runs.runners.of(b.project_id)
         for _ in range(COPY_ROUNDS):
@@ -1064,7 +1074,7 @@ class Builds:
         output = ""
         try:
             data = await self.servers.client(server_id).output(b.key, max((state.output_bytes if state else 0) - TAIL_BYTES, 0))
-            output = secret_service.redactor(secret_service.env(await permissions.secrets(s, project)))(data.decode(errors="replace"))
+            output = (await permissions.redactor(s, project))(data.decode(errors="replace"))
         except RunnerError as exc:
             log.info("Output of build %s not read: %s", b.id, exc)
         await s.refresh(project)  # the server took its time to answer, the settings may be others by now

@@ -15,7 +15,7 @@ class SaveActionArgs(BaseModel):
     id: int = Field(default=0, description="Change this action; 0 = new")
     name: str = ""
     description: str = ""
-    command: str = Field(default="", description="Shell script; runs in your workspace on your runner, project secrets as env vars")
+    command: str = Field(default="", description="Shell script; runs in your workspace on your runner, your secrets as env vars")
     repository: str = Field(default="", description="Repository folder to run in")
     options: list[ActionOption] | None = Field(default=None, description="Set before a run, reach the script as env vars (never put them into the command)")
     next: list[int] | None = Field(default=None, description="Actions started when this one succeeded")
@@ -69,7 +69,7 @@ async def save_action(ctx: ToolContext, args: SaveActionArgs) -> str:
         fields["description"] = args.description
     if "repository" in args.model_fields_set:
         fields["repository"] = args.repository
-    await action_service.update(ctx.session, action, fields, by=by)
+    await action_service.update(ctx.session, action, fields, by=by, writer_id=ctx.agent.id)
     return f"Action {action.id} saved."
 
 

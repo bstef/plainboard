@@ -115,7 +115,7 @@ async def start(spec: JobSpec, cwd: Path | None = None) -> JobState:
         )
     job = Job(proc=proc, log_path=log_path, cwd=cwd)
     _jobs[spec.id] = job
-    _spawn_task(_watch(job, {**spec.credentials.secrets, "GH_TOKEN": spec.credentials.github_token or ""}))
+    _spawn_task(_watch(job, {**spec.credentials.guarded, **spec.credentials.secrets, "GH_TOKEN": spec.credentials.github_token or ""}))
     log.info("Job %s started (pid %s)", spec.id, proc.pid)
     return _state(job)
 

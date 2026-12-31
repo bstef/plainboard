@@ -13,7 +13,7 @@ import shutil
 import tempfile
 import time
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 from plainboard_protocol import SCRATCH, Credentials, FolderMove, RepoSpec, WorkspaceSpec
 
+from . import push_check
 from .config import WORKSPACES_ROOT
 
 log = logging.getLogger(__name__)
@@ -28,9 +29,11 @@ log = logging.getLogger(__name__)
 FETCH_TIMEOUT_SECONDS = 120
 SETUP_TIMEOUT_SECONDS = 1800
 
-# Scripts that succeeded since this container started. In memory on purpose: system packages are
-# gone after a rebuild, so every script has to run again.
-_setup_done: set[str] = set()
+# Scripts that succeeded since this container started, and the secrets they had to do without (WorkspaceSpec.setup_lacks).
+# In memory on purpose: system packages are gone after a rebuild, so every script has to run again.
+_setup_done: set[tuple[str, frozenset[str]]] = set()
+_setup_failed: Counter[tuple[str, frozenset[str]]] = Counter()  # ... that failed without some secrets
+SETUP_TRIES = 3  # so often such a script is tried: without the secret it would fail in every turn
 _setup_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)  # by script: turns with the same one wait for the install instead of repeating it
 _setup_running: set[str] = set()
 _setup_starts = 0  # scripts started so far: whether one ran beside another
@@ -199,8 +202,8 @@ async def _sync_auth(target: Path, repo: RepoSpec, env: dict[str, str], creds: C
 
 
 def tool_env(creds: Credentials) -> dict[str, str]:
-    """Environment for the agent's own commands: the user's secrets, then git (git wins)."""
-    return {**creds.secrets, **git_env(creds)}
+    """Environment for the agent's own commands: the user's secrets, then git (git wins), and the check of its pushes."""
+    return {**creds.secrets, **git_env(creds), **push_check.environment(creds)}
 
 
 def _kill(proc: asyncio.subprocess.Process) -> None:
@@ -289,18 +292,30 @@ async def _update_clone(repo: RepoSpec, target: Path, env: dict[str, str], *, sh
     return None
 
 
-async def _run_setup(script: str, cwd: Path, env: dict[str, str], say: Say = _say_nothing) -> str | None:
+def _setup_is_done(key: str, lacks: frozenset[str]) -> bool:
+    """A run that had all this one would have (or more) counts for it."""
+    return any(done == key and without <= lacks for done, without in _setup_done)
+
+
+async def _run_setup(script: str, cwd: Path, env: dict[str, str], say: Say = _say_nothing, lacks: frozenset[str] = frozenset()) -> str | None:
     """Run the project's setup script once per container and version. Returns a problem, if any. Different scripts run
-    beside each other; what they share is kept apart by apt_queue.py, and one that failed beside another runs once more."""
+    beside each other; what they share is kept apart by apt_queue.py, and one that failed beside another runs once more.
+    ``lacks``: secrets this agent does not get. An agent that gets more of them runs the script once more."""
     key = hashlib.sha256(script.encode()).hexdigest()
-    if key in _setup_done:
+    if _setup_is_done(key, lacks):
         return None
     lock = _setup_locks[key]
     if lock.locked():
         await say("setup_wait", "")
     async with lock:
-        if key in _setup_done:
+        if _setup_is_done(key, lacks):
             return None
+        without = f"This agent does not get these secrets of the project, which the script may need: {', '.join(sorted(lacks))}. " if lacks else ""
+        if lacks and _setup_failed[key, lacks] >= SETUP_TRIES:
+            return (
+                f"The project's setup script is not run for you again, so tools may be missing: it failed {SETUP_TRIES} times. {without}"
+                "It counts as done for you once it succeeds for an agent that gets them; if what is missing stops you, say so in your report."
+            )
         await say("setup", "")
         _setup_running.add(key)
         try:
@@ -314,10 +329,12 @@ async def _run_setup(script: str, cwd: Path, env: dict[str, str], say: Say = _sa
                     if exc.code is not None and again and (beside or _setup_starts > before + 1):
                         log.info("Setup script %s failed beside another one, once more: %s", key[:12], str(exc)[-300:])
                         continue
-                    return f"The project's setup script failed, so tools may be missing: {str(exc)[-600:]}"
+                    if lacks:
+                        _setup_failed[key, lacks] += 1
+                    return f"The project's setup script failed, so tools may be missing. {without}{str(exc)[-600:]}" if lacks else f"The project's setup script failed, so tools may be missing: {str(exc)[-600:]}"
         finally:
             _setup_running.discard(key)
-        _setup_done.add(key)
+        _setup_done.add((key, lacks))
     return None
 
 
@@ -410,6 +427,6 @@ async def prepare_workspace(spec: WorkspaceSpec, creds: Credentials, say: Say = 
         except asyncio.CancelledError:  # stopped half way: the next turn would take what is there for a clone
             shutil.rmtree(target, ignore_errors=True)
             raise
-    if spec.setup_script.strip() and (problem := await _run_setup(spec.setup_script, path, tool_env(creds), say)):
+    if spec.setup_script.strip() and (problem := await _run_setup(spec.setup_script, path, tool_env(creds), say, frozenset(spec.setup_lacks))):
         problems.append(problem)
     return path, problems

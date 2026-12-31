@@ -150,7 +150,7 @@ async def _secret_values(session: AsyncSession, project: Project) -> dict[str, s
     from . import permissions
 
     credentials = await permissions.credentials(session, project)
-    values = {**credentials.secrets, "GitHub token": credentials.github_token or "", "SSH key": credentials.git_ssh_key or ""}
+    values = {**credentials.guarded, "GitHub token": credentials.github_token or "", "SSH key": credentials.git_ssh_key or ""}
     for r in await session.scalars(select(Repository).where(Repository.project_id == project.id)):
         values |= {f"token of {r.name}": decrypt(r.token_enc) or "", f"SSH key of {r.name}": decrypt(r.ssh_key_enc) or ""}
     for s in await session.scalars(select(IssueSource).where(IssueSource.project_id == project.id)):
