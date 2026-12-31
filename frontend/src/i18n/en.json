@@ -1846,7 +1846,14 @@
     "replace": "Replace value",
     "delete": "Delete secret",
     "confirmDelete": "Delete secret {{name}}?",
-    "updated": "updated {{when}}"
+    "updated": "updated {{when}}",
+    "who": "Who gets it",
+    "allAgents": "All agents",
+    "chosenAgents": "Chosen agents",
+    "chooseAgents": "Choose who gets it.",
+    "noAgents": "No agent chosen: nobody gets it.",
+    "globalForAll": "These go to all agents. To limit one in a project, add a secret with the same name there and choose its agents.",
+    "limits": "With chosen agents, only their turns, jobs, setup script and builds get the secret, and the actions and dashboards they wrote. It is no wall between agents: they work on the same machine as the same user, so one that goes looking could still find another's secrets there. Check runs get all secrets."
   },
   "skills": {
     "upload": "Upload skill",

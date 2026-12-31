@@ -160,8 +160,8 @@ class Questions:
             raise ServiceError(why)
         values = await settings_service.get_all(s)
         credentials = await permissions.credentials(s, project, values, account_service.fields(account))
-        redact = secret_service.redactor(credentials.secrets)
-        credentials = credentials.model_copy(update={"secrets": {}})  # nothing runs a command: the project's secrets stay home
+        redact = secret_service.redactor(credentials.guarded)
+        credentials = permissions.without_secrets(credentials)  # nothing runs a command
         repos = await repo_service.list_for_project(s, project.id)
         path, shared = read_folder(project)
         run_id = -1 - secrets.randbelow(2**31)  # no row until it ends: the runner and the token need an id of their own

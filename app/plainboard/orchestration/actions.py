@@ -19,7 +19,6 @@ from ..services import actions as action_service
 from ..services import agents as agent_service
 from ..services import jobs as job_service
 from ..services import permissions
-from ..services import secrets as secret_service
 from ..services.errors import ServiceError
 from . import inbox
 
@@ -46,7 +45,7 @@ async def start(s: AsyncSession, runs: RunManager, project: Project, action: Act
     agent = await _agent(s, action)
     run = await action_service.add_run(s, action, env, started_by, after.id if after else None)
     try:
-        await runs.start_job(s, project, agent, action.command, env=env, folder=action.repository, action_run_id=run.id)
+        await runs.start_job(s, project, agent, action.command, env=env, folder=action.repository, action_run_id=run.id, writer_id=action.writer_id)
     except ServiceError as exc:
         await action_service.end_run(s, run, JobStatus.FAILED, None, str(exc))
         await _tell_failed(s, action, run, str(exc))
@@ -67,7 +66,7 @@ async def ended(s: AsyncSession, runs: RunManager, job: Job, state: JobState | N
     project = await s.get(Project, job.project_id)
     if run is None or action is None or project is None:
         return True  # deleted meanwhile
-    redact = secret_service.redactor(secret_service.env(await permissions.secrets(s, project)))
+    redact = await permissions.redactor(s, project)
     tail = redact(state.tail[-OUTPUT_CHARS:]) if state else "Lost: the runner restarted while it ran."
     await action_service.end_run(s, run, run.status, run.exit_code, tail)
     if run.status == JobStatus.SUCCEEDED:
@@ -127,7 +126,7 @@ async def output(s: AsyncSession, runs: RunManager, project: Project, run: Actio
     if text is None:
         text = run.output
     else:
-        text = secret_service.redactor(secret_service.env(await permissions.secrets(s, project)))(text)
+        text = (await permissions.redactor(s, project))(text)
     return text, run.status == JobStatus.RUNNING
 
 

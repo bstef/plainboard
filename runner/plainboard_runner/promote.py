@@ -8,8 +8,10 @@ from __future__ import annotations
 
 from plainboard_protocol import GitCommit, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec
 
+from plainboard_protocol.secret_findings import on_remote
+
 from . import github
-from .trains import Git, _clone, _lock, default_branch, folder, remote_heads
+from .trains import Git, _clone, _lock, default_branch, folder, leaks, remote_heads
 from .workspace import WorkspaceError
 
 FIRST_PARENT_LIMIT = 1000
@@ -79,6 +81,8 @@ async def push(spec: PromotePushSpec) -> PromoteResult:
                 await git.ok("merge", "--abort")
                 return PromoteResult(ok=False, detail=f"{spec.base} at {spec.sha[:12]} conflicts with {spec.release}: it has commits {spec.base} lacks. Merge {spec.release} into {spec.base} first.")
             target, how = (await git("rev-parse", "HEAD")).strip(), "merge"
+        if release_sha and (found := await leaks(spec.credentials, git, [target], [release_sha], [f"refs/remotes/origin/{spec.release}", f"refs/remotes/origin/{spec.base}"])):
+            return PromoteResult(ok=False, detail=on_remote(found))
         try:
             if target != release_sha:
                 await git("push", "-q", "origin", f"{target}:refs/heads/{spec.release}", timeout=300)

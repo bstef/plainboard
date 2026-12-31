@@ -591,8 +591,8 @@ class Support:
                 credentials = settings_service.credentials(values, account=account_service.fields(account))
                 workspace = WorkspaceSpec(path=f"{get_config().workspaces_root}/{project.slug}/{FOLDER}")
             keys = ("claude_oauth_token", "anthropic_api_key", "openai_api_key", "gemini_api_key", "endpoint_key", "github_token", "git_ssh_key")
-            shown = assistant.filter_for({**credentials.secrets, **{k: v for k in keys if (v := getattr(credentials, k, None))}})
-            credentials = credentials.model_copy(update={"secrets": {}})  # nothing runs a command: the project's secrets stay home
+            shown = assistant.filter_for({**credentials.guarded, **{k: v for k in keys if (v := getattr(credentials, k, None))}})
+            credentials = permissions.without_secrets(credentials)  # nothing runs a command
             run_id = -1 - secrets.randbelow(2**31)
             turn = Turn(request.id, agent.id, agent.name, request.conversation, agent.provider in support_service.IMAGE_PROVIDERS, bool(agent.check_mode))
             ctx = RunContext(

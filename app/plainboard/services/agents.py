@@ -182,7 +182,10 @@ async def update(session: AsyncSession, agent: Agent, data: AgentUpdate, catalog
 async def delete(session: AsyncSession, agent: Agent) -> None:
     if agent.is_manager:
         raise ServiceError("The manager agent cannot be deleted")
+    from . import secrets as secret_service
+
     project_id, agent_id = agent.project_id, agent.id
+    await secret_service.forget_agent(session, agent)
     await session.delete(agent)
     await session.commit()
     bus.publish(project_id, "agent.deleted", {"id": agent_id})

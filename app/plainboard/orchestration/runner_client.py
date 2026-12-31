@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import httpx
-from plainboard_protocol import FolderMoves, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, ProjectFiles, TidyResult, TidySpec, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CompletionResult, CompletionSpec, Credentials, DeleteSpec, JobPort, JobSpec, JobState, LeftoverResult, LeftoverSpec, JobTiming, LimitsEvent, MachineUsage, PhaseEvent, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, PullRequestCheck, PullRequestState, RepoSpec, RunEvent, RunSpec, SessionsDelete, SkillFetch, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamState, parse_event
+from plainboard_protocol import FolderMoves, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTagsResult, GitTagsSpec, PromotePlan, PromotePushSpec, PromoteResult, PromoteSpec, ProjectFiles, TidyResult, TidySpec, CandidatesSpec, CheckResult, CleanupCandidate, CleanupResult, CleanupSpec, CompletionResult, CompletionSpec, Credentials, DeleteSpec, JobPort, JobSpec, JobState, LeftoverResult, LeftoverSpec, JobTiming, LimitsEvent, MachineUsage, PhaseEvent, ProviderAccount, ProviderInfo, SignInAck, SignInFiles, SignInRefresh, PullRequestCheck, PullRequestState, RepoSpec, RunEvent, RunSpec, SecretFinding, SecretScanResult, SecretScanSpec, SessionsDelete, SkillFetch, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec, TrimSpec, UnpushedSpec, UnpushedWork, UpstreamState, parse_event
 from plainboard_protocol.builds import BuildDescription, BuildPackSpec, BuildPlace
 
 from ..services.errors import ServiceError
@@ -622,6 +622,19 @@ class RunnerClient:
             await self._client.post("/github/pull-request/close", json={"credentials": credentials.model_dump(mode="json"), "repo": repo, "number": number}, timeout=90)
         except httpx.HTTPError:
             pass  # tidying up only
+
+    async def secret_scan(self, spec: SecretScanSpec) -> list[SecretFinding]:
+        """Where a pushed branch holds the value of a secret. An older runner does not know; one that could not look
+        stops nothing (the agent's push was checked before)."""
+        try:
+            resp = await self._client.post("/git/secrets", json=spec.model_dump(mode="json"), timeout=600)
+        except httpx.HTTPError as exc:
+            raise RunnerError(unreachable(exc)) from exc
+        if resp.status_code >= 400:
+            if resp.status_code != 404:
+                log.warning("Branch %s was not checked for secrets: %s", spec.branch, resp.text[:300])
+            return []
+        return SecretScanResult.model_validate(resp.json()).found
 
     async def assemble_train(self, spec: TrainSpec) -> TrainResult:
         """Merge finished branches into one train (one check run for all of them)."""

@@ -13,9 +13,11 @@ import shutil
 import time
 from pathlib import Path
 
-from plainboard_protocol import CheckResult, Credentials, GitCommit, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTag, GitTagsResult, GitTagsSpec, JobSpec, JobState, RepoSpec, TidyBranch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec
+from plainboard_protocol import CheckResult, Credentials, SecretFinding, SecretScanSpec, GitCommit, GitLogResult, GitLogSpec, GitPresentResult, GitPresentSpec, GitTag, GitTagsResult, GitTagsSpec, JobSpec, JobState, RepoSpec, TidyBranch, TidyResult, TidySpec, TrainCheckSpec, TrainLandSpec, TrainResult, TrainSpec
 
-from . import deletions, jobs
+from plainboard_protocol.secret_findings import on_remote
+
+from . import deletions, jobs, secret_scan
 from .workspace import WorkspaceError, config_args, git_env, run_cmd
 
 log = logging.getLogger(__name__)
@@ -118,6 +120,27 @@ async def branch_head(credentials: Credentials, remote: RepoSpec, branch: str) -
     return (await remote_heads(Git(credentials, remote, None), remote.url)).get(branch)
 
 
+async def leaks(credentials: Credentials, git: Git, tips: list[str], known: list[str], base: list[str]) -> list[SecretFinding]:
+    """The values of secrets in commits that are on the remote already (push_check.py checks an agent's push before that).
+    A second look, so one that fails stops nothing. An app that does not send ``guarded`` does not know the answer."""
+    if "guarded" not in credentials.model_fields_set or git.cwd is None:
+        return []
+    try:
+        return await asyncio.to_thread(secret_scan.scan, git.cwd, secret_scan.values_of(credentials), tips, known, base)
+    except (secret_scan.ScanError, OSError) as exc:
+        log.warning("Commits in %s could not be checked for secrets: %s", git.cwd, exc)
+        return []
+
+
+async def branch_leaks(spec: SecretScanSpec) -> list[SecretFinding]:
+    async with _lock(spec.key):
+        git = await _clone(spec.credentials, spec.remote, folder(spec.key))
+        base = spec.base or await default_branch(git, spec.remote.url)
+        await git("fetch", "-q", "--no-tags", "origin", *(f"+refs/heads/{name}:refs/remotes/origin/{name}" for name in dict.fromkeys((base, spec.branch))))
+        tip = f"refs/remotes/origin/{base}"
+        return await leaks(spec.credentials, git, [f"refs/remotes/origin/{spec.branch}"], [tip], [tip])
+
+
 CONFLICT_FILES_NAMED = 20
 WARM_DAYS = 7  # a build folder of a train's clone is kept this long, then built anew (it only grows)
 
@@ -180,7 +203,10 @@ async def assemble(spec: TrainSpec) -> TrainResult:
         for branch in members:
             before = await git("rev-parse", "HEAD")
             ref = f"refs/remotes/origin/{branch}"
-            if busy and busy & set(_files(await git("diff", "--name-only", "-z", f"{base_sha}...{ref}"))):
+            tip = f"refs/remotes/origin/{base}"
+            if found := await leaks(spec.credentials, git, [ref], [tip], [tip]):
+                result.leaks[branch] = found
+            elif busy and busy & set(_files(await git("diff", "--name-only", "-z", f"{base_sha}...{ref}"))):
                 result.held.append(branch)
             elif not await git.ok("merge", "-q", "--no-ff", "--no-edit", "-m", merge_message(await _subjects(git, [ref])), ref):
                 unmerged = _files(await git("diff", "--name-only", "-z", "--diff-filter=U"))
@@ -229,9 +255,10 @@ async def start_check(spec: TrainCheckSpec) -> JobState:
         return await jobs.start(JobSpec(id=spec.id, command=spec.command, workspace=str(where), credentials=spec.credentials, env={"PLAINBOARD_BUILD": spec.id}), cwd=where)
 
 
-async def land(spec: TrainLandSpec) -> CheckResult:
+async def land(spec: TrainLandSpec, onto: str = "") -> CheckResult:
     """Push the checked train to the base branch. Not forced: if the base branch moved meanwhile the
-    push is refused, and the train has to be assembled and checked again."""
+    push is refused, and the train has to be assembled and checked again. ``onto``: the branch the commits are
+    new to, if that is not the one they are pushed to."""
     where = folder(spec.key)
     if not (where / ".git").exists():
         return CheckResult(ok=False, detail="The train has not been assembled on this runner")
@@ -239,6 +266,9 @@ async def land(spec: TrainLandSpec) -> CheckResult:
         git = Git(spec.credentials, spec.remote, where)
         if not await git.ok("cat-file", "-e", f"{spec.head_sha}^{{commit}}"):
             await git.ok("fetch", "-q", "--no-tags", "origin", spec.head_sha)  # built elsewhere: the push names what is missing
+        tip = f"refs/remotes/origin/{onto or spec.base}"
+        if await git.ok("rev-parse", "--verify", "-q", tip) and (found := await leaks(spec.credentials, git, [spec.head_sha], [tip], [tip])):
+            return CheckResult(ok=False, detail=on_remote(found))
         try:
             await git("push", "-q", "origin", f"{spec.head_sha}:refs/heads/{spec.base}", timeout=300)
         except WorkspaceError as exc:

@@ -65,25 +65,26 @@ def workspace(project: Project) -> str:
     return f"{root}/{project.slug}/{FOLDER}"
 
 
-async def fetch(s: AsyncSession, runs: RunManager, project: Project, src: DashboardSource, env: dict[str, str]) -> Any:
-    """One fetch of a source. Raises SourceError with what went wrong. Commits ``s`` before it waits."""
+async def fetch(s: AsyncSession, runs: RunManager, project: Project, src: DashboardSource, env: dict[str, str], writer_id: int | None = None) -> Any:
+    """One fetch of a source. Raises SourceError with what went wrong. Commits ``s`` before it waits.
+    ``writer_id``: the agent that wrote it, whose secrets it gets (0: gone; None: a person)."""
     if src.kind == "static":
         return src.data
     if src.kind == "plainboard":
         return await plainboard(s, project, src.query or "", src.params)
-    redact = secret_service.redactor(secret_service.env(await permissions.secrets(s, project)))
+    redact = await permissions.redactor(s, project)
     if src.kind == "http":
-        values = secret_service.env(await permissions.secrets(s, project))
+        values = secret_service.env(await permissions.secrets(s, project, writer_id))
         allow = bool(await settings_service.get(s, "dashboards_private_http"))
         await s.commit()
-        return await http(src, values, allow, redact)
-    return await script(s, runs, project, src, env, redact)
+        return await http(src, values, allow, redact, " for the agent that wrote this source" if writer_id is not None else "")
+    return await script(s, runs, project, src, env, redact, writer_id)
 
 
 # --- script
 
 
-async def script(s: AsyncSession, runs: RunManager, project: Project, src: DashboardSource, env: dict[str, str], redact) -> Any:
+async def script(s: AsyncSession, runs: RunManager, project: Project, src: DashboardSource, env: dict[str, str], redact, writer_id: int | None = None) -> Any:
     hub = runs.runners
     if not hub.accepts(project.id):
         await s.commit()
@@ -92,7 +93,7 @@ async def script(s: AsyncSession, runs: RunManager, project: Project, src: Dashb
         id=token.token_hex(8),
         command=WRAPPER,
         workspace=workspace(project),
-        credentials=await permissions.credentials(s, project),
+        credentials=await permissions.credentials(s, project, agent_id=writer_id),
         env={**env, "PLAINBOARD_DASHBOARD_SCRIPT": src.command, "PLAINBOARD_DASHBOARD_TIMEOUT": str(src.timeout)},
     )
     await s.commit()  # nothing waits on the database while the runner works
@@ -197,13 +198,13 @@ async def check_host(url: str, allow_private: bool) -> None:
         raise SourceError(f"{parts.hostname} is a private address: an admin can allow those in the settings")
 
 
-async def http(src: DashboardSource, values: dict[str, str], allow_private: bool, redact) -> Any:
+async def http(src: DashboardSource, values: dict[str, str], allow_private: bool, redact, whose: str = "") -> Any:
     await check_host(src.url, allow_private)
     headers = {}
     for name, value in src.headers.items():
         if value.startswith("secret:"):
             if value[7:] not in values:
-                raise SourceError(f"Header {name}: no secret {value[7:]}")
+                raise SourceError(f"Header {name}: no secret {value[7:]}{whose}")
             value = values[value[7:]]
         headers[name] = value
     try:

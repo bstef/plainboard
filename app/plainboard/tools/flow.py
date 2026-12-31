@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import re
 
+from plainboard_protocol import SecretScanSpec
+from plainboard_protocol.secret_findings import on_remote
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
@@ -157,6 +159,17 @@ async def merge_when_green(ctx: ToolContext, args: MergeWhenGreenArgs) -> str:
         raise ToolError(f"Could not reach {repo.name}: {str(exc)[:300]}{permissions.github_hint(credentials)}") from exc
     if head is None:
         raise ToolError(f"Branch {branch} is not on the remote of {repo.name}: push it first, then hand it over.")
+    try:
+        scan = SecretScanSpec(credentials=credentials, key=landing_service.train_key(repo), remote=landing_service.remote(repo), base=repo.default_branch or None, branch=branch)
+        leaked = await ctx.runs.runners.of(ctx.project.id).secret_scan(scan)
+    except RunnerError as exc:
+        raise ToolError(f"Could not reach {repo.name}: {str(exc)[:300]}") from exc
+    if leaked:
+        await flow_log.record(
+            ctx.session, ctx.project.id, "landing.secret_found", agent_id=ctx.agent.id, run_id=ctx.run.run_id, assignment_id=ctx.run.assignment_id,
+            repository=repo.name, branch=branch, head=head, secrets=sorted({f.name for f in leaked}), commits=sorted({f.commit for f in leaked}),
+        )  # fmt: skip
+        raise ToolError(f"Not handed over. {on_remote(leaked)} Say in your report which secret has to be replaced, then hand the branch over again.")
     task_id = ctx.run.task_id
     if task_id is None and (run := await ctx.session.get(Run, ctx.run.run_id)):
         task_id = run.task_id

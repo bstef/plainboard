@@ -67,6 +67,9 @@ export interface Secret {
   project_id: number | null;
   name: string;
   description: string;
+  /** Without it only the agents in `agent_ids` get the secret; one for all projects always goes to all. */
+  all_agents: boolean;
+  agent_ids: number[];
   updated_at: string;
 }
 

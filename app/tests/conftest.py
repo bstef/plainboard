@@ -143,6 +143,8 @@ class FakeRunner:
         self.job_timings_of: dict[str, list] = {}  # commit -> how long its jobs of Actions took
         self.on_base: set[str] = set()  # branches the base branch already contains
         self.train_specs: list = []
+        self.secret_scans: list = []
+        self.leaks: dict[str, list] = {}  # branch -> SecretFinding: the value of a secret is in it
         self.breaks = 0  # how many streams broke (BREAK, BREAK_ONCE)
         self.emptied: set[str] = set()  # runs whose turn ended without a step once
         self.train_results: list[TrainResult] = []
@@ -362,6 +364,10 @@ class FakeRunner:
 
     async def branch_head(self, credentials, remote, branch: str) -> str | None:
         return self.branches.get(branch)
+
+    async def secret_scan(self, spec) -> list:
+        self.secret_scans.append(spec)
+        return self.leaks.get(spec.branch, [])
 
     async def assemble_train(self, spec) -> TrainResult:
         self.train_specs.append(spec)

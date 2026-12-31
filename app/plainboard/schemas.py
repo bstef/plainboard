@@ -646,11 +646,15 @@ class SecretCreate(BaseModel):
     name: str = Field(pattern=r"^[A-Z_][A-Z0-9_]*$", max_length=100, description="Environment variable name")
     value: str = Field(min_length=1)
     description: str = Field(default="", max_length=300)
+    all_agents: bool = True
+    agent_ids: list[int] = Field(default_factory=list)  # without all_agents: only these agents of the project get it
 
 
 class SecretUpdate(BaseModel):
     value: str | None = None  # empty = keep
     description: str | None = Field(default=None, max_length=300)
+    all_agents: bool | None = None
+    agent_ids: list[int] | None = None
 
 
 class SecretOut(ORM):
@@ -658,6 +662,8 @@ class SecretOut(ORM):
     project_id: int | None
     name: str
     description: str
+    all_agents: bool = True
+    agent_ids: list[int] = Field(default_factory=list)
     updated_at: UTCDateTime
 
 
