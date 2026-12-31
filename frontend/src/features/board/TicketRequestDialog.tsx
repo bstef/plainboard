@@ -11,6 +11,8 @@ import { Button, Modal } from "../../components/ui";
 import { useShell } from "../layout/shell-context";
 import { useDraft, useDraftFiles } from "../../lib/drafts";
 import { dragsFiles, droppedFiles } from "../../lib/drag";
+import { UploadProgress } from "../../components/UploadProgress";
+import { fittingFiles, isCancelled, uploadFiles, type UploadState } from "../../lib/upload";
 
 /** The manager knows a chat message by this start as a request for a ticket (prompts.py, "How work flows"). */
 const PREFIX = "Ticket request:";
@@ -24,6 +26,13 @@ export function TicketRequestDialog({ manager, onClose, onSent }: { manager: Age
   const [files, setFiles] = useDraftFiles(`ticket-request:${project.id}`);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [progress, setProgress] = useState<UploadState | null>(null);
+  const running = useRef<AbortController | null>(null);
+  const addFiles = (added: File[]) => {
+    const { files: fitting, error: refused } = fittingFiles(added);
+    if (fitting.length) setFiles((cur) => [...cur, ...fitting]);
+    setError(refused || null);
+  };
   const picker = useRef<HTMLInputElement>(null);
   const area = useRef<HTMLTextAreaElement>(null);
   useAutoGrow(area, text);
@@ -37,9 +46,9 @@ export function TicketRequestDialog({ manager, onClose, onSent }: { manager: Age
     try {
       let attachment_ids: number[] = [];
       if (files.length) {
-        const form = new FormData();
-        for (const file of files) form.append("files", file, file.name || "pasted.png");
-        attachment_ids = (await api.post<Attachment[]>(`/agents/${manager.id}/attachments`, form)).map((a) => a.id);
+        const { signal } = (running.current = new AbortController());
+        attachment_ids = (await uploadFiles<Attachment>(`/agents/${manager.id}/attachments`, files, { signal, onProgress: setProgress, resume: true })).map((a) => a.id);
+        setProgress(null);
       }
       await api.post(`/agents/${manager.id}/messages`, { text: `${PREFIX}\n\n${value}`, attachment_ids });
       qc.invalidateQueries({ queryKey: qk.runs(project.id) });
@@ -47,7 +56,8 @@ export function TicketRequestDialog({ manager, onClose, onSent }: { manager: Age
       setFiles([]);
       onSent();
     } catch (err) {
-      setError(errorMessage(err));
+      setError(isCancelled(err) ? null : errorMessage(err));
+      setProgress(null);
       setSending(false);
     }
   };
@@ -55,14 +65,14 @@ export function TicketRequestDialog({ manager, onClose, onSent }: { manager: Age
   const onDrop = (e: DragEvent) => {
     if (!dragsFiles(e)) return;
     e.preventDefault();
-    setFiles((cur) => [...cur, ...droppedFiles(e)]);
+    addFiles(droppedFiles(e));
   };
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     // Office apps also put a picture of copied text on the clipboard: text wins.
     const pasted = Array.from(e.clipboardData.files);
     if (pasted.length && !e.clipboardData.getData("text/plain")) {
       e.preventDefault();
-      setFiles((cur) => [...cur, ...pasted]);
+      addFiles(pasted);
     }
   };
 
@@ -118,7 +128,7 @@ export function TicketRequestDialog({ manager, onClose, onSent }: { manager: Age
             multiple
             hidden
             onChange={(e) => {
-              setFiles((cur) => [...cur, ...Array.from(e.target.files ?? [])]);
+              addFiles(Array.from(e.target.files ?? []));
               e.target.value = "";
             }}
           />
@@ -127,7 +137,8 @@ export function TicketRequestDialog({ manager, onClose, onSent }: { manager: Age
           </Button>
           <span className="text-fg-3 max-sm:hidden">{t("board.request.filesHint")}</span>
         </div>
-        {error && <p className="text-you-fg">{error}</p>}
+        {progress && <UploadProgress state={progress} onCancel={() => running.current?.abort()} />}
+        {error && <p role="alert" className="break-words text-you-fg">{error}</p>}
       </div>
     </Modal>
   );

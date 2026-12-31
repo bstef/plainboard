@@ -277,7 +277,7 @@ export function RichEditor({ pid, site, value, onChange, placeholder, toolbar }:
         <EditorContent editor={editor} />
       </div>
       {(busy || error) && (
-        <p role="status" className={clsx("fixed right-4 bottom-20 z-30 flex items-center gap-1.5 rounded-sm bg-bg px-2 py-1 shadow-lg ring-1 ring-line-2", error && "text-you-fg")}>
+        <p role="status" className={clsx("fixed right-4 bottom-20 z-30 flex max-w-sm items-center gap-1.5 rounded-sm bg-bg px-2 py-1 shadow-lg ring-1 ring-line-2", error && "text-you-fg")}>
           {busy && <Loader2 className="size-3.5 animate-spin" />}
           {error || t("docs.page.uploading")}
         </p>

@@ -8,6 +8,8 @@ import { isAudioFile, isMediaFile, isVideoFile, thumbSrc } from "../lib/media";
 import { AttachmentLink } from "./AttachmentLink";
 import { AudioAttachment } from "./AudioPlayer";
 import { Badge, Button, IconButton } from "./ui";
+import { UploadProgress } from "./UploadProgress";
+import type { UploadState } from "../lib/upload";
 import { VideoThumb } from "./VideoThumb";
 import { dragsFiles, droppedFiles } from "../lib/drag";
 
@@ -18,13 +20,20 @@ export const AttachmentGrid = memo(function AttachmentGrid({
   attachments,
   reviewIds,
   onUpload,
+  uploading,
+  uploadError,
+  onCancelUpload,
   onView,
   onRemove,
   canWrite,
 }: {
   attachments: Attachment[];
   reviewIds?: Set<number>;
-  onUpload: (files: FileList | File[]) => void;
+  onUpload: (files: File[]) => void;
+  uploading: UploadState | null;
+  /** Why files did not get here. */
+  uploadError: string;
+  onCancelUpload: () => void;
   onView: (id: number) => void;
   onRemove: (attachment: Attachment) => void;
   canWrite: boolean;
@@ -61,7 +70,7 @@ export const AttachmentGrid = memo(function AttachmentGrid({
         multiple
         hidden
         onChange={(e) => {
-          if (e.target.files) onUpload(e.target.files);
+          onUpload(Array.from(e.target.files ?? []));
           e.target.value = "";
         }}
       />
@@ -126,6 +135,8 @@ export const AttachmentGrid = memo(function AttachmentGrid({
             ))}
           </div>
         )}
+        {uploading && <UploadProgress state={uploading} onCancel={onCancelUpload} className="mt-2" />}
+        {uploadError && <p role="alert" className="mt-2 break-words text-you-fg">{uploadError}</p>}
         {(hidden > 0 || all) && attachments.length > FIRST && (
           <Button size="sm" variant="ghost" className="mt-2 w-full" onClick={() => setAll(!all)}>
             {all ? t("ticket.fewerFiles") : t("ticket.allFiles", { count: attachments.length })}

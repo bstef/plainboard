@@ -6,17 +6,20 @@ import { useTranslation } from "react-i18next";
 import { api, errorMessage } from "../../api/client";
 import { useCopying, useStreamingText } from "../../api/events";
 import { qk, readingUp, useConversation, useMe, useRuns, useSettings } from "../../api/queries";
-import type { Attachment, ChatPart, Conversation } from "../../api/types";
+import type { ChatPart, Conversation } from "../../api/types";
 import { Avatar } from "../../components/Avatar";
 import { Markdown } from "../../components/Markdown";
 import { PendingFile } from "../../components/PendingFile";
+import { UploadProgress } from "../../components/UploadProgress";
 import { useMentionPicker, useReadMentionsOf } from "../../components/Mentions";
 import { AgentSquare, ChatPanelToggle, SwitchTrack, IconButton, Select, Spinner } from "../../components/ui";
 import { formatCost, formatDateTime, formatTokens } from "../../lib/format";
 import { sendsOnEnter, useAutoGrow, useDismiss, useInView, useStored } from "../../lib/hooks";
 import { useNow } from "../../lib/time";
 import { seedChat, useChatSeed, useDraft, useDraftFiles } from "../../lib/drafts";
+import { fittingFiles } from "../../lib/upload";
 import { useChatOutbox } from "./chatOutbox";
+import { useChatUploads } from "./chatUploads";
 import { useShell } from "../layout/shell-context";
 import { AskDialog } from "./AskDialog";
 import { LimitsRing } from "./LimitsRing";
@@ -75,6 +78,12 @@ export function ChatPanel({
   const [seenId, setSeenId] = useState<number | null>(null);
   const [details, setDetails] = useStored<boolean>("plainboard.chatDetails", false);
   const [files, setFiles] = useDraftFiles(`chat:${agentId}`);
+  const [error, setError] = useState<string | null>(null);
+  const addFiles = (added: Iterable<File>) => {
+    const { files: fitting, error: refused } = fittingFiles(added);
+    if (fitting.length) setFiles((cur) => [...cur, ...fitting]);
+    setError(refused || null);
+  };
   const [seed, setSeed] = useState<{ text: string; n: number } | null>(null);
   // A request prepared elsewhere (openChat with a text): into the field, once.
   const prepared = useChatSeed(agentId);
@@ -105,10 +114,10 @@ export function ChatPanel({
   // What one sent stands in the chat at once, while it is still on its way: uploading its files, or in
   // the outbox until the chat shows it as the server has it.
   const { items: outbox } = useChatOutbox(me?.id ?? 0, agentId, () => qc.invalidateQueries({ queryKey: qk.runs(project.id) }));
-  const [uploading, setUploading] = useState<{ text: string; files: number } | null>(null);
+  const { uploads, uploading } = useChatUploads(me?.id ?? 0, agentId);
   const outgoing = [
-    ...outbox.filter((i) => !i.error && !arrived.has(i.key)).map((i) => ({ key: i.key, text: i.text, files: i.attachment_ids.length })),
-    ...(uploading ? [{ key: "uploading", ...uploading }] : []),
+    ...outbox.filter((i) => !i.error && !arrived.has(i.key)).map((i) => ({ key: i.key, text: i.text, files: i.attachment_ids.length, progress: null })),
+    ...(uploading ? [{ key: "uploading", text: uploading.text, files: uploading.files.length, progress: uploading.progress }] : []),
   ];
   // A message the agent has not read yet stays at the very bottom, below whatever the agent still
   // writes, in the order it was sent. Once read it takes its place: at the time it was read, above
@@ -342,7 +351,7 @@ export function ChatPanel({
   const onDrop = (e: DragEvent) => {
     if (!dragsFiles(e)) return;
     e.preventDefault();
-    if (agent.enabled) setFiles((cur) => [...cur, ...droppedFiles(e)]);
+    if (agent.enabled) addFiles(droppedFiles(e));
   };
 
   return (
@@ -419,7 +428,9 @@ export function ChatPanel({
               <span className="min-w-0 flex-1 truncate text-fg-3">{t("chat.sending")}</span>
             </Head>
             {o.text && <div className="break-words whitespace-pre-wrap text-fg-2">{o.text}</div>}
-            {o.files > 0 && (
+            {o.progress ? (
+              <UploadProgress state={o.progress} onCancel={uploads.cancel} className="mt-1" />
+            ) : o.files > 0 && (
               <span className="mt-1 flex items-center gap-1 text-fg-3">
                 <Paperclip className="size-4" />
                 {t("chat.fileCount", { count: o.files })}
@@ -482,8 +493,10 @@ export function ChatPanel({
         readsAfterStep={reads === "step"}
         files={files}
         onFilesChange={setFiles}
+        onAddFiles={addFiles}
+        error={error}
+        onError={setError}
         arrived={arrived}
-        onUploading={setUploading}
       />
       )}
     </div>
@@ -666,8 +679,10 @@ function Composer({
   readsAfterStep,
   files,
   onFilesChange,
+  onAddFiles,
+  error,
+  onError: setError,
   arrived,
-  onUploading,
 }: {
   /** A text to start from, put into the field when it changes. */
   seed?: { text: string; n: number } | null;
@@ -682,18 +697,18 @@ function Composer({
   /** The working agent reads a message after its current step, not after its whole turn. */
   readsAfterStep: boolean;
   files: File[];
-  onFilesChange: (files: File[]) => void;
+  onFilesChange: (files: File[] | ((cur: File[]) => File[])) => void;
+  /** Picked or pasted ones: those too large are refused at once. */
+  onAddFiles: (files: Iterable<File>) => void;
+  error: string | null;
+  onError: (error: string | null) => void;
   /** Keys of sent messages the chat shows. */
   arrived: Set<string>;
-  /** A message whose files are being uploaded before it goes out; null when done. */
-  onUploading: (message: { text: string; files: number } | null) => void;
 }) {
   const { t } = useTranslation();
   const { project } = useShell();
   const qc = useQueryClient();
   const [text, setText] = useDraft(`chat:${agentId}`);
-  const [error, setError] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
   // A question instead of a message (Ctrl+Enter or the ? button): answered in a window of its own.
   const [asking, setAsking] = useState<string | null>(null);
   const shortcut = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "⌘+Enter" : "Ctrl+Enter";
@@ -724,6 +739,16 @@ function Composer({
     setError(rejected.error ?? null);
   }, [outbox, items]);
 
+  // Cancelled or failed: text and files are back in the field, before what was written meanwhile.
+  const { uploads, uploading, back } = useChatUploads(me?.id ?? 0, agentId);
+  useEffect(() => {
+    const returned = uploads.takeBack();
+    if (!returned) return;
+    setText((cur) => [returned.text, cur].filter((x) => x.trim()).join("\n\n"));
+    onFilesChange((cur) => [...returned.files, ...cur]);
+    setError(returned.error || null);
+  }, [uploads, back]);
+
   const takeBack = (key: string) => {
     const item = outgoing.find((i) => i.key === key);
     if (!item) return;
@@ -731,33 +756,17 @@ function Composer({
     setText((cur) => (cur.trim() ? `${item.text}\n\n${cur}` : item.text));
   };
 
-  const send = async () => {
+  const send = () => {
     const value = text.trim();
     const pending = files;
-    if ((!value && !pending.length) || sending) return;
-    setError(null);
+    if ((!value && !pending.length) || uploading) return;
+    const { error: refused } = fittingFiles(pending);
+    setError(refused || null);
+    if (refused) return;
     setText("");
     onFilesChange([]);
-    if (!pending.length) {
-      outbox.add(value, []);
-      return;
-    }
-    setSending(true);
-    onUploading({ text: value, files: pending.length });
-    try {
-      const form = new FormData();
-      for (const file of pending) form.append("files", file, file.name || "pasted.png");
-      const attachment_ids = (await api.post<Attachment[]>(`/agents/${agentId}/attachments`, form)).map((a) => a.id);
-      outbox.add(value, attachment_ids);
-    } catch (err) {
-      // Files can't wait in the browser's storage: they stay in the field until sent again.
-      setText(value);
-      onFilesChange(pending);
-      setError(errorMessage(err));
-    } finally {
-      setSending(false);
-      onUploading(null);
-    }
+    if (pending.length) void uploads.start(value, pending, (ids) => outbox.add(value, ids));
+    else outbox.add(value, []);
   };
 
   const askQuestion = () => {
@@ -772,7 +781,7 @@ function Composer({
     const pasted = Array.from(e.clipboardData.files);
     if (pasted.length && !e.clipboardData.getData("text/plain")) {
       e.preventDefault();
-      onFilesChange([...files, ...pasted]);
+      onAddFiles(pasted);
     }
   };
 
@@ -783,14 +792,14 @@ function Composer({
       askQuestion();
     } else if (sendsOnEnter(e)) {
       e.preventDefault();
-      void send();
+      send();
     }
   };
 
   return (
     <div className="shrink-0 border-t border-line px-3 pt-2.5 pb-3">
       <div className={className}>
-      {error && <p className="mb-2 text-you-fg">{error}</p>}
+      {error && <p role="alert" className="mb-2 break-words text-you-fg">{error}</p>}
       {waiting && outgoing.some((i) => !i.error && !i.sent) && (
         <div role="status" data-part="outbox" className="mb-2 flex flex-col gap-1">
           <p className="flex items-center gap-2 font-semibold">
@@ -832,7 +841,7 @@ function Composer({
           multiple
           hidden
           onChange={(e) => {
-            onFilesChange([...files, ...Array.from(e.target.files ?? [])]);
+            onAddFiles(Array.from(e.target.files ?? []));
             e.target.value = "";
           }}
         />
@@ -874,7 +883,7 @@ function Composer({
         </IconButton>
         <button
           onClick={send}
-          disabled={(!text.trim() && !files.length) || disabled || sending}
+          disabled={(!text.trim() && !files.length) || disabled || !!uploading}
           aria-label={runningId ? queuedText : t("chat.send")}
           title={runningId ? queuedText : undefined}
           data-part="send"

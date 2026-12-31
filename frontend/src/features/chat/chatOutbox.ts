@@ -20,10 +20,14 @@ export interface OutgoingChat {
 }
 
 const RETRY_MS = 3000;
+/** A try without an answer for so long is over: a dead connection would hold up all that follow. Its key
+ * makes the next try safe. */
+const ANSWER_MS = 30000;
 /** A sent one the chat never shows (its turn was dropped before it was written down) is let go after this. */
 const SENT_KEEP_MS = 30000;
 
-const unreachable = (err: unknown) => !(err instanceof ApiError) || err.status === 502 || err.status === 503 || err.status === 504;
+// 520 to 530: Cloudflare can't reach the server.
+const unreachable = (err: unknown) => !(err instanceof ApiError) || (err.status >= 502 && err.status <= 504) || (err.status >= 520 && err.status <= 530);
 
 const newKey = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
@@ -96,7 +100,7 @@ class ChatOutbox {
     try {
       for (let item = this.next(); item; item = this.next()) {
         try {
-          await api.post(`/agents/${this.agentId}/messages`, { text: item.text, attachment_ids: item.attachment_ids, client_key: item.key });
+          await api.post(`/agents/${this.agentId}/messages`, { text: item.text, attachment_ids: item.attachment_ids, client_key: item.key }, AbortSignal.timeout(ANSWER_MS));
           this.waiting = false;
           // Until the chat shows it, it stays where it is: no gap between the two.
           const key = item.key;

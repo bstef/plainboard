@@ -39,6 +39,7 @@ import { DocMarkdown } from "./DocMarkdown";
 import { findTable, TableEditor, type FoundTable } from "./TableEditor";
 import { base, rel, releaseHref, releaseOf, useDocPage, useDocsRefresh, useDocTranslation, useDocVersion, useDocVersions, useFindPages, useRelease } from "./queries";
 import { droppedFiles } from "../../lib/drag";
+import { uploadFiles } from "../../lib/upload";
 
 // The editor for those who write (#203), loaded only for them.
 const RichPage = lazy(() => import("./editor/RichPage").then((m) => ({ default: m.RichPage })));
@@ -294,9 +295,7 @@ export function fileMarkdown(file: Attachment, mode?: "light" | "dark"): string 
 }
 
 export async function upload(pid: number, site: DocSite, files: File[]): Promise<Attachment[]> {
-  const form = new FormData();
-  for (const f of files) form.append("files", f);
-  return api.post<Attachment[]>(`${base(pid)}/sites/${site.id}/files`, form);
+  return uploadFiles<Attachment>(`${base(pid)}/sites/${site.id}/files`, files);
 }
 
 export function MarkdownArea({ pid, site, area, value, onChange }: { pid: number; site: DocSite; area: RefObject<HTMLTextAreaElement | null>; value: string; onChange: (v: string) => void }) {
@@ -366,6 +365,7 @@ export function Toolbar({ pid, site, area, setBody }: { pid: number; site: DocSi
   const file = useRef<HTMLInputElement>(null);
   const [linking, setLinking] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
   const menuRef = useRef<HTMLDivElement>(null);
   const mode = useRef<"light" | "dark" | undefined>(undefined);
   const [menu, setMenu] = useState<{ top: number; left: number } | null>(null);
@@ -450,14 +450,18 @@ export function Toolbar({ pid, site, area, setBody }: { pid: number; site: DocSi
           e.target.value = "";
           if (!files.length || !area.current) return;
           setBusy(true);
+          setError("");
           try {
             const done = await upload(pid, site, files);
             insertBlock(area.current, setBody, done.map((f) => fileMarkdown(f, mode.current)).join("\n"));
+          } catch (err) {
+            setError(errorMessage(err));
           } finally {
             setBusy(false);
           }
         }}
       />
+      {error && createPortal(<p role="alert" className="fixed right-4 bottom-20 z-30 max-w-sm rounded-sm bg-bg px-2 py-1 break-words text-you-fg shadow-lg ring-1 ring-line-2">{error}</p>, document.body)}
       {inTable && (
         <Button size="sm" variant="ghost" className="ml-auto" icon={<Table className="size-3.5" />} onClick={run(openTable)}>
           {t("docs.tool.editTable")}

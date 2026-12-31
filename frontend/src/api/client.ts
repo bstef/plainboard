@@ -1,4 +1,6 @@
+import i18n from "../i18n";
 import { pauseAutomaticSignIn } from "../lib/automaticSignIn";
+import { answerDetail } from "../lib/transfer";
 
 export class ApiError extends Error {
   constructor(
@@ -11,8 +13,11 @@ export class ApiError extends Error {
 
 type Body = Record<string, unknown> | unknown[] | FormData | undefined;
 
-async function request<T>(method: string, path: string, body?: Body): Promise<T> {
-  const init: RequestInit = { method, credentials: "same-origin", headers: {} };
+/** For an answer without a reason of its own, e.g. a proxy's error page (over HTTP/2 not even a status text). */
+export const statusText = (status: number) => i18n.t(status === 413 ? "errors.tooLarge" : "errors.status", { status });
+
+async function request<T>(method: string, path: string, body?: Body, signal?: AbortSignal): Promise<T> {
+  const init: RequestInit = { method, credentials: "same-origin", headers: {}, signal };
   if (body instanceof FormData) {
     init.body = body;
   } else if (body !== undefined) {
@@ -24,14 +29,7 @@ async function request<T>(method: string, path: string, body?: Body): Promise<T>
     window.dispatchEvent(new Event("plainboard:unauthorized"));
   }
   if (!resp.ok) {
-    let detail = resp.statusText;
-    try {
-      const data = await resp.json();
-      detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
-    } catch {
-      /* not json */
-    }
-    throw new ApiError(resp.status, detail);
+    throw new ApiError(resp.status, answerDetail(await resp.text().catch(() => "")) || statusText(resp.status));
   }
   if (resp.status === 204) return undefined as T;
   return (await resp.json()) as T;
@@ -39,7 +37,7 @@ async function request<T>(method: string, path: string, body?: Body): Promise<T>
 
 export const api = {
   get: <T>(path: string) => request<T>("GET", path),
-  post: <T>(path: string, body?: Body) => request<T>("POST", path, body),
+  post: <T>(path: string, body?: Body, signal?: AbortSignal) => request<T>("POST", path, body, signal),
   put: <T>(path: string, body?: Body) => request<T>("PUT", path, body),
   patch: <T>(path: string, body?: Body) => request<T>("PATCH", path, body),
   del: <T = void>(path: string) => request<T>("DELETE", path),

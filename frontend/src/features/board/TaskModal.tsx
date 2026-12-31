@@ -14,6 +14,7 @@ import { AgentSquare, AgentDot, Badge, Button, ErrorText, IconButton, Input, Mod
 import { formatDateTime, timeAgo } from "../../lib/format";
 import { useDuration, useWorkSeconds } from "../../lib/time";
 import { useDraft } from "../../lib/drafts";
+import { useUpload } from "../../lib/upload";
 import { useShell } from "../layout/shell-context";
 import { STATUSES } from "./Board";
 import { Decisions, isMedia, reviewAttachmentIds } from "./Decisions";
@@ -46,19 +47,17 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
   };
 
   // Stable, like the ticket's unchanged parts: the attachments are not drawn again on every update of the ticket.
+  const { progress, upload: uploadTo, cancel } = useUpload();
+  const [uploadError, setUploadError] = useState("");
   const upload = useCallback(
-    async (files: FileList | File[]) => {
+    async (files: File[]) => {
       if (!files.length) return;
-      const form = new FormData();
-      for (const file of Array.from(files)) form.append("files", file, file.name || "pasted.png");
-      try {
-        await api.post(`/tasks/${taskId}/attachments`, form);
-        qc.invalidateQueries({ queryKey: qk.task(taskId) });
-      } catch (err) {
-        setError(err);
-      }
+      setUploadError("");
+      const { stored, error: failed } = await uploadTo(`/tasks/${taskId}/attachments`, files);
+      if (failed) setUploadError(failed);
+      if (stored) qc.invalidateQueries({ queryKey: qk.task(taskId) });
     },
-    [taskId, qc],
+    [taskId, qc, uploadTo],
   );
 
   const removeAttachment = useCallback(
@@ -164,7 +163,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
           <AttachmentGrid
             attachments={data.attachments}
             reviewIds={reviewIds}
-            onUpload={upload}
+            onUpload={upload} uploading={progress} uploadError={uploadError} onCancelUpload={cancel}
             onView={setViewing}
             onRemove={removeAttachment}
             canWrite={canWrite}
